@@ -1,0 +1,68 @@
+namespace btok
+
+/// Normalize, pre-tokenize and model-tokenize one segment of input (a gap
+/// between added tokens).
+pub fn process_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
+    let norm = normalize_text(t.normalizer, seg)
+    if pretok_adds_prefix(t.pretok) && !norm.starts_with(" ") {
+        let prefixed = " "
+        prefixed.push(norm)
+        norm = prefixed
+    }
+    let raw = std.bytes.of_str(norm)
+    let nb = raw.view_of()
+    if t.kind is ModelKind.Spm {
+        spm_piece(t, nb, 0, nb.len(), mut out)
+        return
+    }
+    let pieces: Vec<(u64, u64)> = []
+    run_pretok(t.pretok, nb, 0, nb.len(), mut pieces)
+    for p in pieces {
+        match t.kind {
+            ModelKind.Bpe => bpe_piece(t, nb, p.0, p.1, mut out),
+            ModelKind.WordPiece => wp_piece(t, norm, nb, p.0, p.1, mut out),
+            ModelKind.Spm => {},
+        }
+    }
+}
+
+pub fn encode_into(t: Tokenizer, text: str, add_special: bool, mut out: Vec<u32>) {
+    let body: Vec<u32> = []
+    if t.added.len() == 0 {
+        process_segment(t, text, mut body)
+    } else {
+        let raw = std.bytes.of_str(text)
+        split_added(t, text, raw.view_of(), mut body)
+    }
+    if add_special && t.add_bos && t.bos_id != NO_ID {
+        out.push(t.bos_id)
+    }
+    if add_special {
+        match t.post {
+            PostProc.Template { single } => {
+                for item in single {
+                    match item {
+                        PostItem.Special(id) => out.push(id),
+                        PostItem.Sequence => {
+                            for id in body {
+                                out.push(id)
+                            }
+                        },
+                    }
+                }
+            },
+            PostProc.None => {
+                for id in body {
+                    out.push(id)
+                }
+            },
+        }
+    } else {
+        for id in body {
+            out.push(id)
+        }
+    }
+    if add_special && t.add_eos && t.eos_id != NO_ID {
+        out.push(t.eos_id)
+    }
+}

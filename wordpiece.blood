@@ -1,0 +1,62 @@
+namespace btok
+
+/// Tokenize one pre-tokenized word with the WordPiece model: greedy longest
+/// match from the left, `##` on continuing subwords, `[UNK]` when a word cannot
+/// be fully matched or exceeds `max_input_chars_per_word`.
+pub fn wp_piece(t: Tokenizer, text: str, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    if lo >= hi {
+        return
+    }
+    let starts: Vec<u64> = []
+    let i = lo
+    while i < hi {
+        starts.push(i)
+        let d = decode_at(bytes, i)
+        i += d.1
+    }
+    let nchars = starts.len()
+    starts.push(hi)
+    if nchars > t.wp_max_chars {
+        if t.unk_id != NO_ID {
+            out.push(t.unk_id)
+        }
+        return
+    }
+    let ids: Vec<u32> = []
+    let s: u64 = 0
+    let bad = false
+    while s < nchars {
+        let e = nchars
+        let found: u32 = NO_ID
+        let found_end: u64 = 0
+        while e > s {
+            let cand = ""
+            if s > 0 {
+                cand.push(t.wp_prefix)
+            }
+            cand.push(text[starts[s]..starts[e]])
+            let id = t.vocab.get(cand) ?? NO_ID
+            if id != NO_ID {
+                found = id
+                found_end = e
+                break
+            }
+            e -= 1
+        }
+        if found == NO_ID {
+            bad = true
+            break
+        }
+        ids.push(found)
+        s = found_end
+    }
+    if bad {
+        if t.unk_id != NO_ID {
+            out.push(t.unk_id)
+        }
+    } else {
+        for id in ids {
+            out.push(id)
+        }
+    }
+}

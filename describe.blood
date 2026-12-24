@@ -1,0 +1,105 @@
+namespace btok
+
+fn describe_behavior(b: SplitBehavior) -> str {
+    match b {
+        SplitBehavior.Isolated => "Isolated",
+        SplitBehavior.Removed => "Removed",
+        SplitBehavior.MergedWithPrevious => "MergedWithPrevious",
+        SplitBehavior.MergedWithNext => "MergedWithNext",
+        SplitBehavior.Contiguous => "Contiguous",
+    }
+}
+
+pub fn describe_normalizer(n: Normalizer) -> str {
+    match n {
+        Normalizer.Empty => "none",
+        Normalizer.Bert { clean_text, handle_chinese, lowercase, strip_accents } => "BertNormalizer(clean_text=$clean_text, handle_chinese_chars=$handle_chinese, lowercase=$lowercase, strip_accents=$strip_accents)",
+        Normalizer.Sequence(items) => {
+            let s = "Sequence["
+            let first = true
+            for it in items {
+                if !first {
+                    s.push(", ")
+                }
+                s.push(describe_normalizer(it))
+                first = false
+            }
+            s.push("]")
+            s
+        },
+        Normalizer.Lowercase => "Lowercase",
+        Normalizer.StripAccents => "StripAccents",
+        Normalizer.Replace { pattern, content } => "Replace($pattern -> $content)",
+        Normalizer.Prepend { prepend } => "Prepend($prepend)",
+    }
+}
+
+pub fn describe_pretok(p: PreTok) -> str {
+    match p {
+        PreTok.None => "none",
+        PreTok.ByteLevel { add_prefix_space, use_regex } => "ByteLevel(add_prefix_space=$add_prefix_space, use_regex=$use_regex)",
+        PreTok.SplitQwen2 { behavior, invert } => "Split(Qwen2 regex, ${describe_behavior(behavior)}, invert=$invert)",
+        PreTok.SplitGpt2 { behavior, invert } => "Split(GPT-2 regex, ${describe_behavior(behavior)}, invert=$invert)",
+        PreTok.SplitRegex { behavior, invert, .. } => "Split(regex, ${describe_behavior(behavior)}, invert=$invert)",
+        PreTok.Bert => "BertPreTokenizer",
+        PreTok.Whitespace => "Whitespace",
+        PreTok.WhitespaceSplit => "WhitespaceSplit",
+        PreTok.Sequence(items) => {
+            let s = "Sequence["
+            let first = true
+            for it in items {
+                if !first {
+                    s.push(", ")
+                }
+                s.push(describe_pretok(it))
+                first = false
+            }
+            s.push("]")
+            s
+        },
+    }
+}
+
+pub fn describe_decoder(d: Decoder) -> str {
+    match d {
+        Decoder.None => "none",
+        Decoder.ByteLevel => "ByteLevel",
+        Decoder.WordPiece { prefix, cleanup } => "WordPiece(prefix=$prefix, cleanup=$cleanup)",
+        Decoder.Spm { add_space_prefix } => "Spm(add_space_prefix=$add_space_prefix)",
+        Decoder.Sequence(items) => {
+            let s = "Sequence["
+            let first = true
+            for it in items {
+                if !first {
+                    s.push(", ")
+                }
+                s.push(describe_decoder(it))
+                first = false
+            }
+            s.push("]")
+            s
+        },
+    }
+}
+
+pub fn describe_post(p: PostProc) -> str {
+    match p {
+        PostProc.None => "none",
+        PostProc.Template { single } => {
+            let s = "TemplateProcessing("
+            let first = true
+            for item in single {
+                if !first {
+                    s.push(" ")
+                }
+                match item {
+                    PostItem.Special(id) => s.push("#$id"),
+                    PostItem.Sequence => s.push("A"),
+                }
+                first = false
+            }
+            s.push(")")
+            s
+        },
+    }
+}

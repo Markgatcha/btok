@@ -1,0 +1,187 @@
+namespace btok
+
+/// Binary search over inclusive `[lo, hi]` pairs stored as `[lo0, hi0, lo1, hi1, ...]`.
+pub fn in_ranges(ranges: [u32], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let a = ranges[mid * 2]
+        let b = ranges[mid * 2 + 1]
+        if cp < a {
+            hi = mid
+        } else if cp > b {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_letter(cp: u32) -> bool {
+    if cp < 128 {
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+    }
+    in_ranges(LETTER_RANGES, cp)
+}
+
+pub fn is_number(cp: u32) -> bool {
+    if cp < 128 {
+        return cp >= '0' && cp <= '9'
+    }
+    in_ranges(NUMBER_RANGES, cp)
+}
+
+pub fn is_mark(cp: u32) -> bool {
+    if cp < 128 {
+        return false
+    }
+    in_ranges(MARK_RANGES, cp)
+}
+
+/// `\p{Lu}|\p{Lt}|\p{Lm}|\p{Lo}`: the first letter class of the Qwen2 pattern.
+pub fn is_upper_class(cp: u32) -> bool {
+    if cp < 128 {
+        return cp >= 'A' && cp <= 'Z'
+    }
+    in_ranges(UPPER_RANGES, cp)
+}
+
+/// `\p{Ll}|\p{Lm}|\p{Lo}|\p{M}`: the second letter class of the Qwen2 pattern.
+pub fn is_lower_class(cp: u32) -> bool {
+    if cp < 128 {
+        return cp >= 'a' && cp <= 'z'
+    }
+    in_ranges(LOWER_RANGES, cp)
+}
+
+/// BERT's whitespace set: Unicode White_Space minus U+000B, U+000C and U+0085.
+pub fn is_ws(cp: u32) -> bool {
+    if cp < 128 {
+        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'
+    }
+    in_ranges(WS_RANGES, cp)
+}
+
+/// Unicode White_Space (what regex `\s` matches): BERT's set plus U+000B, U+000C, U+0085.
+pub fn is_regex_ws(cp: u32) -> bool {
+    if cp < 128 {
+        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C
+    }
+    if cp == 0x85 {
+        return true
+    }
+    in_ranges(WS_RANGES, cp)
+}
+
+/// BERT's `clean_text` control set: Cc, Cf, Co and U+FFFD, minus whitespace.
+pub fn is_control(cp: u32) -> bool {
+    if cp < 128 {
+        return (cp < 32 && cp != 9 && cp != 10 && cp != 13) || cp == 127
+    }
+    in_ranges(CONTROL_RANGES, cp)
+}
+
+/// BERT's punctuation set: Unicode P* plus the ASCII punctuation ranges.
+pub fn is_punct(cp: u32) -> bool {
+    if cp < 128 {
+        return (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+    }
+    in_ranges(PUNCT_RANGES, cp)
+}
+
+pub fn is_chinese(cp: u32) -> bool {
+    if cp < 0x3400 {
+        return false
+    }
+    in_ranges(CHINESE_RANGES, cp)
+}
+
+fn find_key(keys: [u32], cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = keys[mid]
+        if k == cp {
+            return .Some(mid)
+        }
+        if k < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Full Unicode lowercase mapping (Unicode 16.0). ASCII takes the fast path.
+pub fn lower_cp(cp: u32) -> str {
+    if cp < 128 {
+        if cp >= 'A' && cp <= 'Z' {
+            return std.text.from_scalar(cp + 32)
+        }
+        return std.text.from_scalar(cp)
+    }
+    if find_key(LOWER_KEYS, cp) is .Some(i) {
+        let a = LOWER_OFF[i]
+        let b = LOWER_OFF[i + 1]
+        return std.text.from_utf8_lossy(LOWER_DATA[a..b])
+    }
+    std.text.from_scalar(cp)
+}
+
+/// NFD decomposition with nonspacing marks (Mn) removed. Hangul syllables are
+/// decomposed algorithmically; everything else comes from the generated table.
+pub fn strip_accents_cp(cp: u32) -> str {
+    if cp < 128 {
+        return std.text.from_scalar(cp)
+    }
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        let s = cp - 0xAC00
+        let l = 0x1100 + s / 588
+        let v = 0x1161 + (s % 588) / 28
+        let t = s % 28
+        let out = std.text.from_scalar(l)
+        std.text.push_scalar(mut out, v)
+        if t != 0 {
+            std.text.push_scalar(mut out, 0x11A7 + t)
+        }
+        return out
+    }
+    if find_key(STRIP_KEYS, cp) is .Some(i) {
+        let a = STRIP_OFF[i]
+        let b = STRIP_OFF[i + 1]
+        return std.text.from_utf8_lossy(STRIP_DATA[a..b])
+    }
+    std.text.from_scalar(cp)
+}
+
+/// Decode one UTF-8 scalar at byte offset `at` of valid UTF-8 text.
+pub fn decode_at(bytes: [u8], at: u64) -> (u32, u64) {
+    let b = bytes[at]
+    if b < 0x80 {
+        return (b.to_u32(), 1)
+    }
+    if b < 0xE0 {
+        let cp = ((b & 0x1F).to_u32() << 6) | (bytes[at + 1] & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if b < 0xF0 {
+        let cp = ((b & 0x0F).to_u32() << 12) | ((bytes[at + 1] & 0x3F).to_u32() << 6) | (bytes[at + 2] & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    let cp = ((b & 0x07).to_u32() << 18) | ((bytes[at + 1] & 0x3F).to_u32() << 12) | ((bytes[at + 2] & 0x3F).to_u32() << 6) | (bytes[at + 3] & 0x3F).to_u32()
+    (cp, 4)
+}
+
+/// Scalar at byte offset `at` (valid UTF-8), without its length.
+pub fn cp_at(bytes: [u8], at: u64) -> u32 {
+    let b = bytes[at]
+    if b < 0x80 {
+        return b.to_u32()
+    }
+    let d = decode_at(bytes, at)
+    d.0
+}

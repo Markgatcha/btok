@@ -1,0 +1,321 @@
+namespace btok
+
+fn read_gguf_prefix(path: str, want: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot open GGUF file '$path'" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot stat GGUF file '$path'" },
+    }
+    let n: u64 = if size < want { size } else { want }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let got = std.sys.Fs.read_at(fd, 0, n, mut buf) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read GGUF file '$path'" },
+    }
+    if got != n {
+        fail Error { message: "short read on GGUF file '$path'" }
+    }
+    buf
+}
+
+fn gguf_read_strings(b: [u8], key: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let kv = gguf.find_kv(b, key)
+    if kv is .Some(e) {
+        if e.as_array_info(b) is .Some(ai) {
+            let pos = ai.data_offset
+            let i: u64 = 0
+            while i < ai.count {
+                let sr = gguf.read_str_span(b, pos, 16777216)
+                if sr is .Some(r) {
+                    let s = r.span.to_str(b)
+                    if s is .Some(v) {
+                        out.push(v)
+                    } else {
+                        fail Error { message: "GGUF key '$key' has invalid UTF-8" }
+                    }
+                    pos = r.next
+                } else {
+                    fail Error { message: "GGUF key '$key' is truncated" }
+                }
+                i += 1
+            }
+        } else {
+            fail Error { message: "GGUF key '$key' is not a string array" }
+        }
+    }
+    out
+}
+
+fn gguf_read_u32_array(b: [u8], key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let kv = gguf.find_kv(b, key)
+    if kv is .Some(e) {
+        if e.as_array_info(b) is .Some(ai) {
+            if ai.elem_type is gguf.ValueType.Uint32 || ai.elem_type is gguf.ValueType.Int32 {
+                let pos = ai.data_offset
+                let i: u64 = 0
+                while i < ai.count {
+                    out.push(std.bytes.load_u32_le(b, pos))
+                    pos += 4
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+fn gguf_read_f32_array(b: [u8], key: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let kv = gguf.find_kv(b, key)
+    if kv is .Some(e) {
+        if e.as_array_info(b) is .Some(ai) {
+            if ai.elem_type is gguf.ValueType.Float32 {
+                let pos = ai.data_offset
+                let i: u64 = 0
+                while i < ai.count {
+                    let bits = std.bytes.load_u32_le(b, pos)
+                    out.push(std.f32.from_bits(bits))
+                    pos += 4
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_merge(s: str) -> Option<(str, str)> {
+    let sp = s.find(" ") catch { NotFound { .. } => return .None }
+    .Some((s[0..sp].clone(), s[sp + 1..].clone()))
+}
+
+fn compile_pcre_opt(pattern: str) -> Option<regex.PcreMatcher> {
+    let m = regex.compile_pcre(pattern) catch { regex.Refused { .. } => return .None }
+    .Some(m)
+}
+
+fn gguf_pretok(pre: str) -> PreTok {
+    if pre == "gpt2" {
+        return PreTok.SplitGpt2 { behavior: SplitBehavior.Isolated, invert: false }
+    }
+    if pre == "qwen2" || pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" {
+        return PreTok.SplitQwen2 { behavior: SplitBehavior.Isolated, invert: false }
+    }
+    if pre == "llama3" || pre == "llama-bpe" {
+        if compile_pcre_opt(LLAMA3_PATTERN) is .Some(matcher) {
+            return PreTok.SplitRegex { matcher, behavior: SplitBehavior.Isolated, invert: false }
+        }
+    }
+    PreTok.SplitGpt2 { behavior: SplitBehavior.Isolated, invert: false }
+}
+
+fn gguf_pretok_name(model: str, pre: str) -> str {
+    if model == "gpt2" {
+        if pre == "gpt2" {
+            return "Split(GPT-2 regex, Isolated)"
+        }
+        if pre == "qwen2" || pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" {
+            return "Split(Qwen2 regex, Isolated) [GGUF pre=$pre]"
+        }
+        if pre == "llama3" || pre == "llama-bpe" {
+            return "Split(Llama-3 regex, Isolated) [GGUF pre=$pre]"
+        }
+        return "Split(GPT-2 regex, Isolated) [GGUF pre '$pre' mapped to GPT-2]"
+    }
+    if model == "bert" {
+        return "BertPreTokenizer"
+    }
+    if model == "llama" {
+        return "SentencePiece (spaces -> U+2581)"
+    }
+    "none"
+}
+
+pub fn load_gguf_buf(b: [u8]) -> Tokenizer fails { Error } {
+    let info = gguf.inspect(b, 0)
+    if !(info.status is .Ok) {
+        fail Error { message: "invalid or truncated GGUF header" }
+    }
+    let model = opt_str_or(gguf.get_str(b, "tokenizer.ggml.model"), "")
+    if model.is_empty() {
+        fail Error { message: "GGUF file has no tokenizer.ggml.model" }
+    }
+    let pre = opt_str_or(gguf.get_str(b, "tokenizer.ggml.pre"), "")
+    let tokens = gguf_read_strings(b, "tokenizer.ggml.tokens")?
+    if tokens.len() == 0 {
+        fail Error { message: "GGUF file has no tokenizer.ggml.tokens" }
+    }
+    let token_types = gguf_read_u32_array(b, "tokenizer.ggml.token_type")
+    let scores = gguf_read_f32_array(b, "tokenizer.ggml.scores")
+    let merge_strs = gguf_read_strings(b, "tokenizer.ggml.merges")?
+
+    let vocab: Map<str, u32> = Map.new()
+    let id_to_token: Vec<str> = []
+    for i in 0..tokens.len() {
+        vocab.insert(tokens[i].clone(), i.to_u32())
+        id_to_token.push(tokens[i].clone())
+    }
+
+    let added: Vec<AddedToken> = []
+    let special: Vec<bool> = []
+    for i in 0..tokens.len() {
+        special.push(false)
+    }
+    if token_types.len() == tokens.len() {
+        for i in 0..tokens.len() {
+            let ty = token_types[i]
+            if ty == 3 || ty == 4 {
+                let is_sp = ty == 3
+                if is_sp {
+                    special.items.set(i, true)
+                }
+                added.push(AddedToken {
+                    id: i.to_u32(),
+                    content: tokens[i].clone(),
+                    special: is_sp,
+                    normalized: false,
+                    single_word: false,
+                    lstrip: false,
+                    rstrip: false,
+                })
+            }
+        }
+    }
+
+    let merges: Map<u64, u64> = Map.new()
+    let merge_count: u64 = 0
+    let rank: u64 = 0
+    for ms in merge_strs {
+        if split_merge(ms) is .Some(pair) {
+            let a = pair.0
+            let b2 = pair.1
+            let ia = vocab.get(a) ?? NO_ID
+            let ib = vocab.get(b2) ?? NO_ID
+            let merged = a.clone()
+            merged.push(b2)
+            let im = vocab.get(merged) ?? NO_ID
+            if ia != NO_ID && ib != NO_ID && im != NO_ID {
+                let key = (ia.to_u64() << 32) | ib.to_u64()
+                let val = (rank << 32) | im.to_u64()
+                merges.insert(key, val)
+                merge_count += 1
+            }
+        }
+        rank += 1
+    }
+
+    let kind = if model == "bert" {
+        ModelKind.WordPiece
+    } else if model == "llama" {
+        ModelKind.Spm
+    } else {
+        ModelKind.Bpe
+    }
+    let normalizer = if model == "bert" {
+        Normalizer.Bert { clean_text: true, handle_chinese: true, lowercase: true, strip_accents: true }
+    } else {
+        Normalizer.Empty
+    }
+    let pretok = if model == "bert" {
+        PreTok.Bert
+    } else if model == "llama" {
+        PreTok.None
+    } else {
+        gguf_pretok(pre)
+    }
+    let decoder = if model == "bert" {
+        Decoder.WordPiece { prefix: "##", cleanup: true }
+    } else if model == "llama" {
+        Decoder.Spm { add_space_prefix: opt_bool_or(gguf.get_bool(b, "tokenizer.ggml.add_space_prefix"), true) }
+    } else {
+        Decoder.ByteLevel
+    }
+    let ignore_merges = model == "gpt2" && (pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" || pre == "qwen2")
+    let (byte_char_id, byte_fallback_id) = build_byte_tables(vocab)
+    let (added_ac, added_order) = build_added_ac(added)
+    let added_map: Map<str, u32> = Map.new()
+    for i in 0..added.len() {
+        added_map.insert(added[i].content.clone(), i.to_u32())
+    }
+    let bos_id = opt_u32_or(gguf.get_u32(b, "tokenizer.ggml.bos_token_id"), NO_ID)
+    let eos_id = opt_u32_or(gguf.get_u32(b, "tokenizer.ggml.eos_token_id"), NO_ID)
+    let unk_id = opt_u32_or(gguf.get_u32(b, "tokenizer.ggml.unknown_token_id"), NO_ID)
+    let pad_id = opt_u32_or(gguf.get_u32(b, "tokenizer.ggml.padding_token_id"), NO_ID)
+    let add_bos = opt_bool_or(gguf.get_bool(b, "tokenizer.ggml.add_bos_token"), false)
+    let add_eos = opt_bool_or(gguf.get_bool(b, "tokenizer.ggml.add_eos_token"), false)
+    let unk_token = if unk_id != NO_ID && unk_id.to_u64() < tokens.len() {
+        tokens[unk_id.to_u64()].clone()
+    } else {
+        ""
+    }
+    let normalizer_name = describe_normalizer(normalizer)
+    let pretok_name = gguf_pretok_name(model, pre)
+    let decoder_name = describe_decoder(decoder)
+    let model_name = if model == "bert" {
+        "WordPiece (GGUF bert)"
+    } else if model == "llama" {
+        "SentencePiece BPE (GGUF llama)"
+    } else {
+        "BPE (GGUF $model)"
+    }
+
+    Tokenizer {
+        kind,
+        vocab,
+        id_to_token,
+        merges,
+        merge_count,
+        byte_char_id,
+        byte_fallback: model == "llama",
+        byte_fallback_id,
+        ignore_merges,
+        fuse_unk: false,
+        unk_id,
+        unk_token,
+        wp_prefix: "##",
+        wp_max_chars: 100,
+        normalizer,
+        pretok,
+        post: PostProc.None,
+        decoder,
+        added,
+        added_ac,
+        added_order,
+        added_map,
+        special,
+        bos_id,
+        eos_id,
+        pad_id,
+        add_bos,
+        add_eos,
+        bpe_prefix: "",
+        bpe_suffix: "",
+        spm_add_space_prefix: opt_bool_or(gguf.get_bool(b, "tokenizer.ggml.add_space_prefix"), true),
+        model_name,
+        normalizer_name,
+        pretok_name,
+        decoder_name,
+        post_name: "none",
+        source: "gguf",
+        scores,
+        token_types,
+        gguf_pre: pre,
+    }
+}
+
+pub fn load_gguf_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    let buf = read_gguf_prefix(path, 16777216)?
+    let b = buf.view_of()
+    let info = gguf.inspect(b, 0)
+    if info.status is .NeedMoreBytes {
+        let buf2 = read_gguf_prefix(path, 134217728)?
+        return load_gguf_buf(buf2.view_of())?
+    }
+    if !(info.status is .Ok) {
+        fail Error { message: "invalid GGUF header in '$path'" }
+    }
+    load_gguf_buf(b)?
+}

@@ -1,0 +1,693 @@
+namespace btok
+
+/// The Qwen2 / Llama-3-style Split pattern used by Dory2's tokenizer.json.
+pub const QWEN2_PATTERN: str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+/// The GPT-2 ByteLevel split pattern.
+pub const GPT2_PATTERN: str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+
+/// Llama-3's Split pattern (used for GGUF `pre = "llama3"`).
+pub const LLAMA3_PATTERN: str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+fn is_other_class(cp: u32) -> bool {
+    !is_regex_ws(cp) && !is_letter(cp) && !is_number(cp)
+}
+
+fn is_x_class(cp: u32) -> bool {
+    !(cp == '\r' || cp == '\n' || is_letter(cp) || is_number(cp))
+}
+
+fn prev_char_start(bytes: [u8], lo: u64, k: u64) -> u64 {
+    let p = k - 1
+    while p > lo && (bytes[p] & 0xC0) == 0x80 {
+        p -= 1
+    }
+    p
+}
+
+/// GPT-2 pattern scanner: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+pub fn scan_gpt2(bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        let c = d.0
+        let cl = d.1
+        // contractions
+        if c == '\'' && i + 1 < hi {
+            let n = cp_at(bytes, i + 1)
+            if n == 's' || n == 't' || n == 'm' || n == 'd' {
+                out.push((i, i + 2))
+                i += 2
+                continue
+            }
+            if (n == 'r' || n == 'v') && i + 2 < hi && cp_at(bytes, i + 2) == 'e' {
+                out.push((i, i + 3))
+                i += 3
+                continue
+            }
+            if n == 'l' && i + 2 < hi && cp_at(bytes, i + 2) == 'l' {
+                out.push((i, i + 3))
+                i += 3
+                continue
+            }
+        }
+        if is_letter(c) {
+            let j = i + cl
+            let k = j
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_letter(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if c == ' ' && i + 1 < hi && is_letter(cp_at(bytes, i + 1)) {
+            let k = i + 1
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_letter(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if is_number(c) {
+            let k = i + cl
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_number(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if c == ' ' && i + 1 < hi && is_number(cp_at(bytes, i + 1)) {
+            let k = i + 1
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_number(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if is_other_class(c) {
+            let k = i + cl
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_other_class(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if c == ' ' && i + 1 < hi && is_other_class(cp_at(bytes, i + 1)) {
+            let k = i + 1
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_other_class(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        // whitespace run
+        let k = i + cl
+        while k < hi {
+            let e = decode_at(bytes, k)
+            if is_regex_ws(e.0) {
+                k += e.1
+            } else {
+                break
+            }
+        }
+        let p = prev_char_start(bytes, i, k)
+        if k == hi || p == i {
+            out.push((i, k))
+            i = k
+        } else {
+            // back off one scalar: \s+(?!\S) leaves the last whitespace for the next piece
+            out.push((i, p))
+            i = p
+        }
+    }
+}
+
+fn qwen_alt1(bytes: [u8], j: u64, hi: u64) -> u64 {
+    let k = j
+    while k < hi {
+        let e = decode_at(bytes, k)
+        if is_upper_class(e.0) {
+            k += e.1
+        } else {
+            break
+        }
+    }
+    let m = k
+    while m < hi {
+        let e = decode_at(bytes, m)
+        if is_lower_class(e.0) {
+            m += e.1
+        } else {
+            break
+        }
+    }
+    if m > k {
+        return m
+    }
+    if k > j {
+        let p = prev_char_start(bytes, j, k)
+        if is_lower_class(cp_at(bytes, p)) {
+            return k
+        }
+    }
+    0
+}
+
+fn qwen_alt2(bytes: [u8], j: u64, hi: u64) -> u64 {
+    let k = j
+    while k < hi {
+        let e = decode_at(bytes, k)
+        if is_upper_class(e.0) {
+            k += e.1
+        } else {
+            break
+        }
+    }
+    if k == j {
+        return 0
+    }
+    let m = k
+    while m < hi {
+        let e = decode_at(bytes, m)
+        if is_lower_class(e.0) {
+            m += e.1
+        } else {
+            break
+        }
+    }
+    m
+}
+
+/// Qwen2 pattern scanner (Dory2, Qwen2, Pixtral, Tekken):
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|...`
+pub fn scan_qwen2(bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        let c = d.0
+        let cl = d.1
+        // letter/mark alternatives: Alt1 with X, Alt1 without X, Alt2 with X, Alt2 without X
+        if is_x_class(c) {
+            let e = qwen_alt1(bytes, i + cl, hi)
+            if e > 0 {
+                out.push((i, e))
+                i = e
+                continue
+            }
+        }
+        let e1 = qwen_alt1(bytes, i, hi)
+        if e1 > 0 {
+            out.push((i, e1))
+            i = e1
+            continue
+        }
+        if is_x_class(c) {
+            let e = qwen_alt2(bytes, i + cl, hi)
+            if e > 0 {
+                out.push((i, e))
+                i = e
+                continue
+            }
+        }
+        let e2 = qwen_alt2(bytes, i, hi)
+        if e2 > 0 {
+            out.push((i, e2))
+            i = e2
+            continue
+        }
+        // Alt3: \p{N} (one scalar)
+        if is_number(c) {
+            out.push((i, i + cl))
+            i += cl
+            continue
+        }
+        // Alt4: ?[^\s\p{L}\p{N}]+[\r\n/]*
+        if c == ' ' && i + 1 < hi && is_other_class(cp_at(bytes, i + 1)) {
+            let k = i + 1
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_other_class(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            while k < hi {
+                let b = bytes[k]
+                if b == '\r' || b == '\n' || b == '/' {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        if is_other_class(c) {
+            let k = i + cl
+            while k < hi {
+                let e = decode_at(bytes, k)
+                if is_other_class(e.0) {
+                    k += e.1
+                } else {
+                    break
+                }
+            }
+            while k < hi {
+                let b = bytes[k]
+                if b == '\r' || b == '\n' || b == '/' {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            out.push((i, k))
+            i = k
+            continue
+        }
+        // whitespace run
+        let k = i + cl
+        while k < hi {
+            let e = decode_at(bytes, k)
+            if is_regex_ws(e.0) {
+                k += e.1
+            } else {
+                break
+            }
+        }
+        // Alt5: \s*[\r\n]+ -> match through the last \r or \n in the run
+        let last_nl: u64 = 0
+        let has_nl = false
+        let p = i
+        while p < k {
+            let b = bytes[p]
+            if b == '\r' || b == '\n' {
+                last_nl = p
+                has_nl = true
+            }
+            p += 1
+        }
+        if has_nl {
+            out.push((i, last_nl + 1))
+            i = last_nl + 1
+            continue
+        }
+        // Alt6: \s+(?!\S)
+        let p2 = prev_char_start(bytes, i, k)
+        if k < hi && p2 > i {
+            out.push((i, p2))
+            i = p2
+            continue
+        }
+        // Alt6 at end of input, or Alt7: \s+ for a single scalar before non-whitespace
+        out.push((i, k))
+        i = k
+    }
+}
+
+/// BERT pre-tokenizer: split on whitespace (dropped) and punctuation (isolated).
+pub fn scan_bert(bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        let c = d.0
+        if is_ws(c) {
+            i += d.1
+            continue
+        }
+        if is_punct(c) {
+            out.push((i, i + d.1))
+            i += d.1
+            continue
+        }
+        let k = i + d.1
+        while k < hi {
+            let e = decode_at(bytes, k)
+            if is_ws(e.0) || is_punct(e.0) {
+                break
+            }
+            k += e.1
+        }
+        out.push((i, k))
+        i = k
+    }
+}
+
+/// WhitespaceSplit: split on whitespace, dropping it.
+pub fn scan_ws_split(bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        if is_regex_ws(d.0) {
+            i += d.1
+            continue
+        }
+        let k = i + d.1
+        while k < hi {
+            let e = decode_at(bytes, k)
+            if is_regex_ws(e.0) {
+                break
+            }
+            k += e.1
+        }
+        out.push((i, k))
+        i = k
+    }
+}
+
+/// Whitespace: split on whitespace, keeping each whitespace run as a piece.
+pub fn scan_ws_isolated(bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        let ws = is_regex_ws(d.0)
+        let k = i + d.1
+        while k < hi {
+            let e = decode_at(bytes, k)
+            if is_regex_ws(e.0) != ws {
+                break
+            }
+            k += e.1
+        }
+        out.push((i, k))
+        i = k
+    }
+}
+
+fn emit_split(lo: u64, hi: u64, matches: Vec<(u64, u64)>, behavior: SplitBehavior, mut out: Vec<(u64, u64)>) {
+    match behavior {
+        SplitBehavior.Isolated => {
+            let pos = lo
+            for m in matches {
+                if m.0 > pos {
+                    out.push((pos, m.0))
+                }
+                out.push((m.0, m.1))
+                pos = m.1
+            }
+            if pos < hi {
+                out.push((pos, hi))
+            }
+        },
+        SplitBehavior.Removed => {
+            let pos = lo
+            for m in matches {
+                if m.0 > pos {
+                    out.push((pos, m.0))
+                }
+                pos = m.1
+            }
+            if pos < hi {
+                out.push((pos, hi))
+            }
+        },
+        SplitBehavior.MergedWithPrevious => {
+            let pos = lo
+            for m in matches {
+                out.push((pos, m.1))
+                pos = m.1
+            }
+            if pos < hi {
+                out.push((pos, hi))
+            }
+        },
+        SplitBehavior.MergedWithNext => {
+            let pos = lo
+            let pending: u64 = 0
+            let has_pending = false
+            for m in matches {
+                if has_pending {
+                    out.push((pending, m.0))
+                    has_pending = false
+                } else if m.0 > pos {
+                    out.push((pos, m.0))
+                }
+                pending = m.0
+                has_pending = true
+                pos = m.1
+            }
+            if has_pending {
+                out.push((pending, hi))
+            } else if pos < hi {
+                out.push((pos, hi))
+            }
+        },
+        SplitBehavior.Contiguous => {
+            let pos = lo
+            for m in matches {
+                if m.0 > pos {
+                    out.push((pos, m.0))
+                }
+                out.push((m.0, m.1))
+                pos = m.1
+            }
+            if pos < hi {
+                out.push((pos, hi))
+            }
+        },
+    }
+}
+
+fn invert_matches(lo: u64, hi: u64, matches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let inv: Vec<(u64, u64)> = []
+    let pos = lo
+    for m in matches {
+        if m.0 > pos {
+            inv.push((pos, m.0))
+        }
+        pos = m.1
+    }
+    if pos < hi {
+        inv.push((pos, hi))
+    }
+    inv
+}
+
+fn scan_qwen2_split(bytes: [u8], lo: u64, hi: u64, behavior: SplitBehavior, invert: bool, mut out: Vec<(u64, u64)>) {
+    let raw: Vec<(u64, u64)> = []
+    scan_qwen2(bytes, lo, hi, mut raw)
+    if invert {
+        let inv = invert_matches(lo, hi, raw)
+        emit_split(lo, hi, inv, behavior, mut out)
+    } else {
+        emit_split(lo, hi, raw, behavior, mut out)
+    }
+}
+
+fn scan_gpt2_split(bytes: [u8], lo: u64, hi: u64, behavior: SplitBehavior, invert: bool, mut out: Vec<(u64, u64)>) {
+    let raw: Vec<(u64, u64)> = []
+    scan_gpt2(bytes, lo, hi, mut raw)
+    if invert {
+        let inv = invert_matches(lo, hi, raw)
+        emit_split(lo, hi, inv, behavior, mut out)
+    } else {
+        emit_split(lo, hi, raw, behavior, mut out)
+    }
+}
+
+fn scan_pcre_split(matcher: regex.PcreMatcher, bytes: [u8], lo: u64, hi: u64, behavior: SplitBehavior, invert: bool, mut out: Vec<(u64, u64)>) {
+    let slice = bytes[lo..hi]
+    let raw: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at <= slice.len() {
+        let m = regex.PcreMatcher.find_at(matcher, slice, at)
+        if m is .Some(sp) {
+            raw.push((lo + sp.lo, lo + sp.hi))
+            if sp.hi == sp.lo {
+                at = sp.hi + 1
+            } else {
+                at = sp.hi
+            }
+        } else {
+            break
+        }
+    }
+    if invert {
+        let inv = invert_matches(lo, hi, raw)
+        emit_split(lo, hi, inv, behavior, mut out)
+    } else {
+        emit_split(lo, hi, raw, behavior, mut out)
+    }
+}
+
+pub fn pretok_adds_prefix(spec: PreTok) -> bool {
+    match spec {
+        PreTok.ByteLevel { add_prefix_space, .. } => add_prefix_space,
+        PreTok.Sequence(items) => {
+            for item in items {
+                if pretok_adds_prefix(item) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn run_pretok(spec: PreTok, bytes: [u8], lo: u64, hi: u64, mut out: Vec<(u64, u64)>) {
+    match spec {
+        PreTok.None => out.push((lo, hi)),
+        PreTok.ByteLevel { use_regex, .. } => {
+            if use_regex {
+                scan_gpt2(bytes, lo, hi, mut out)
+            } else {
+                out.push((lo, hi))
+            }
+        },
+        PreTok.SplitQwen2 { behavior, invert } => scan_qwen2_split(bytes, lo, hi, behavior, invert, mut out),
+        PreTok.SplitGpt2 { behavior, invert } => scan_gpt2_split(bytes, lo, hi, behavior, invert, mut out),
+        PreTok.SplitRegex { matcher, behavior, invert } => scan_pcre_split(matcher, bytes, lo, hi, behavior, invert, mut out),
+        PreTok.Bert => scan_bert(bytes, lo, hi, mut out),
+        PreTok.WhitespaceSplit => scan_ws_split(bytes, lo, hi, mut out),
+        PreTok.Whitespace => scan_ws_isolated(bytes, lo, hi, mut out),
+        PreTok.Sequence(items) => {
+            let cur: Vec<(u64, u64)> = [(lo, hi)]
+            for item in items {
+                let next: Vec<(u64, u64)> = []
+                for p in cur {
+                    run_pretok(item, bytes, p.0, p.1, mut next)
+                }
+                cur = next
+            }
+            for p in cur {
+                out.push(p)
+            }
+        },
+    }
+}
+
+/// Apply the normalizer chain to `text`.
+pub fn normalize_text(spec: Normalizer, text: str) -> str {
+    match spec {
+        Normalizer.Empty => text.clone(),
+        Normalizer.Bert { clean_text, handle_chinese, lowercase, strip_accents } => {
+            let out = std.text.with_capacity(text.len() + 16)
+            let bytes = std.bytes.of_str(text)
+            let b = bytes.view_of()
+            let i: u64 = 0
+            while i < b.len() {
+                let d = decode_at(b, i)
+                let c = d.0
+                i += d.1
+                if clean_text {
+                    if is_control(c) {
+                        continue
+                    }
+                    if is_ws(c) {
+                        std.text.push_scalar(mut out, ' ')
+                        continue
+                    }
+                }
+                let chinese = handle_chinese && is_chinese(c)
+                if chinese {
+                    std.text.push_scalar(mut out, ' ')
+                }
+                if lowercase {
+                    let low = lower_cp(c)
+                    if strip_accents {
+                        let lb = std.bytes.of_str(low)
+                        let lv = lb.view_of()
+                        let j: u64 = 0
+                        while j < lv.len() {
+                            let e = decode_at(lv, j)
+                            j += e.1
+                            let s = strip_accents_cp(e.0)
+                            std.text.push(mut out, s)
+                        }
+                    } else {
+                        std.text.push(mut out, low)
+                    }
+                } else if strip_accents {
+                    let s = strip_accents_cp(c)
+                    std.text.push(mut out, s)
+                } else {
+                    std.text.push_scalar(mut out, c)
+                }
+                if chinese {
+                    std.text.push_scalar(mut out, ' ')
+                }
+            }
+            out
+        },
+        Normalizer.Sequence(items) => {
+            let cur = text.clone()
+            for item in items {
+                cur = normalize_text(item, cur)
+            }
+            cur
+        },
+        Normalizer.Lowercase => {
+            let out = std.text.with_capacity(text.len())
+            let bytes = std.bytes.of_str(text)
+            let b = bytes.view_of()
+            let i: u64 = 0
+            while i < b.len() {
+                let d = decode_at(b, i)
+                i += d.1
+                std.text.push(mut out, lower_cp(d.0))
+            }
+            out
+        },
+        Normalizer.StripAccents => {
+            let out = std.text.with_capacity(text.len())
+            let bytes = std.bytes.of_str(text)
+            let b = bytes.view_of()
+            let i: u64 = 0
+            while i < b.len() {
+                let d = decode_at(b, i)
+                i += d.1
+                std.text.push(mut out, strip_accents_cp(d.0))
+            }
+            out
+        },
+        Normalizer.Replace { pattern, content } => {
+            if pattern.is_empty() {
+                return text.clone()
+            }
+            text.replace(pattern, content)
+        },
+        Normalizer.Prepend { prepend } => {
+            let out = prepend.clone()
+            out.push(text)
+            out
+        },
+    }
+}

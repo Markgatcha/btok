@@ -1,0 +1,483 @@
+namespace btok
+
+@derive(std.Json)
+pub struct EncodeOut {
+    pub ids: Vec<u32>,
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct DecodeOut {
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct CountOut {
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct InfoOut {
+    pub source: str,
+    pub model: str,
+    pub vocab_size: u64,
+    pub merges: u64,
+    pub added_tokens: u64,
+    pub special_tokens: u64,
+    pub bos_id: i64,
+    pub eos_id: i64,
+    pub unk_id: i64,
+    pub pad_id: i64,
+    pub normalizer: str,
+    pub pre_tokenizer: str,
+    pub decoder: str,
+    pub post_processor: str,
+}
+
+fn usage_text() -> str {
+    "btok 0.1.0 - HuggingFace-compatible tokenizer (BPE / WordPiece / GGUF)\n\nusage:\n  btok encode <tokenizer> <text|-> [--json] [--no-special-tokens]\n  btok decode <tokenizer> <ids...|-> [--json] [--keep-special-tokens]\n  btok count <tokenizer> <text|-> [--json] [--no-special-tokens]\n  btok info <tokenizer> [--json]\n  btok --version\n  btok --help\n\n<tokenizer> is a HuggingFace tokenizer.json or a GGUF file (auto-detected).\n<text|-> reads text from stdin when the argument is '-' or omitted.\ndecode reads whitespace- or comma-separated ids from stdin when the ids argument is '-'.\nexit codes: 0 success, 1 tokenizer/input error, 2 usage error\n"
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut b) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read stdin" },
+    }) > 0 {}
+    b.to_str() catch { std.Malformed { .. } => fail Error { message: "stdin is not valid UTF-8" } }
+}
+
+fn load_tok(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    load_auto(path)?
+}
+
+fn parse_ids(text: str) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            cur.push_byte(c)
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+            if !cur.is_empty() {
+                let v = std.num.parse_u64(cur) catch {
+                    std.Malformed { .. } => fail Error { message: "invalid token id '$cur'" },
+                    std.Overflow { .. } => fail Error { message: "token id out of range '$cur'" },
+                }
+                if v > 0xFFFFFFFF {
+                    fail Error { message: "token id out of range '$cur'" }
+                }
+                out.push(v.to_u32())
+                std.text.clear(mut cur)
+            }
+        } else {
+            fail Error { message: "invalid character in token ids" }
+        }
+        i += 1
+    }
+    if !cur.is_empty() {
+        let v = std.num.parse_u64(cur) catch {
+            std.Malformed { .. } => fail Error { message: "invalid token id '$cur'" },
+            std.Overflow { .. } => fail Error { message: "token id out of range '$cur'" },
+        }
+        if v > 0xFFFFFFFF {
+            fail Error { message: "token id out of range '$cur'" }
+        }
+        out.push(v.to_u32())
+    }
+    out
+}
+
+fn cmd_encode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let text_arg = ""
+    let json = false
+    let add_special = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else if a == "--no-special-tokens" {
+            add_special = false
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else if text_arg.is_empty() {
+            text_arg = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: encode needs a tokenizer path")
+        return 2
+    }
+    let text = if text_arg.is_empty() || text_arg == "-" {
+        read_stdin() catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+    } else {
+        text_arg.clone()
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let ids = tok.encode_with(text, add_special)
+    if json {
+        let out = EncodeOut { ids: ids.clone(), count: ids.len() }
+        let s = std.json.encode(out)
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        let s = ""
+        for k in 0..ids.len() {
+            if k > 0 {
+                s.push(" ")
+            }
+            s.push_u64(ids[k].to_u64())
+        }
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+fn cmd_decode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let json = false
+    let skip_special = true
+    let id_parts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else if a == "--keep-special-tokens" {
+            skip_special = false
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else {
+            id_parts.push(a.clone())
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: decode needs a tokenizer path")
+        return 2
+    }
+    if id_parts.len() == 0 {
+        std.sys.Stdio.eprintln("btok: decode needs token ids (or '-' for stdin)")
+        return 2
+    }
+    let id_text = ""
+    if id_parts.len() == 1 && id_parts[0] == "-" {
+        id_text = read_stdin() catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+    } else {
+        for p in id_parts {
+            if !id_text.is_empty() {
+                id_text.push(" ")
+            }
+            id_text.push(p)
+        }
+    }
+    let ids = parse_ids(id_text) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let text = tok.decode_with(ids, skip_special)
+    if json {
+        let out = DecodeOut { text: text.clone() }
+        let s = std.json.encode(out)
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+fn cmd_count(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let text_arg = ""
+    let json = false
+    let add_special = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else if a == "--no-special-tokens" {
+            add_special = false
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else if text_arg.is_empty() {
+            text_arg = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: count needs a tokenizer path")
+        return 2
+    }
+    let text = if text_arg.is_empty() || text_arg == "-" {
+        read_stdin() catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+    } else {
+        text_arg.clone()
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let n = tok.encode_with(text, add_special).len()
+    if json {
+        let out = CountOut { count: n }
+        let s = std.json.encode(out)
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        let s = ""
+        s.push_u64(n)
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: info needs a tokenizer path")
+        return 2
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let inf = tok.info()
+    if json {
+        let out = InfoOut {
+            source: inf.source.clone(),
+            model: inf.model.clone(),
+            vocab_size: inf.vocab_size,
+            merges: inf.merges,
+            added_tokens: inf.added_tokens,
+            special_tokens: inf.special_tokens,
+            bos_id: inf.bos_id,
+            eos_id: inf.eos_id,
+            unk_id: inf.unk_id,
+            pad_id: inf.pad_id,
+            normalizer: inf.normalizer.clone(),
+            pre_tokenizer: inf.pre_tokenizer.clone(),
+            decoder: inf.decoder.clone(),
+            post_processor: inf.post_processor.clone(),
+        }
+        let s = std.json.encode(out)
+        s.push("\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        let s = ""
+        s.push("source: ${inf.source}\n")
+        s.push("model: ${inf.model}\n")
+        s.push("vocab_size: ${inf.vocab_size}\n")
+        s.push("merges: ${inf.merges}\n")
+        s.push("added_tokens: ${inf.added_tokens}\n")
+        s.push("special_tokens: ${inf.special_tokens}\n")
+        s.push("bos_id: ${inf.bos_id}\n")
+        s.push("eos_id: ${inf.eos_id}\n")
+        s.push("unk_id: ${inf.unk_id}\n")
+        s.push("pad_id: ${inf.pad_id}\n")
+        s.push("normalizer: ${inf.normalizer}\n")
+        s.push("pre_tokenizer: ${inf.pre_tokenizer}\n")
+        s.push("decoder: ${inf.decoder}\n")
+        s.push("post_processor: ${inf.post_processor}\n")
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
+
+
+fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else {
+        b - 'A' + 10
+    }
+}
+
+fn decode_hex(s: str) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    if s.len() % 2 != 0 {
+        fail Error { message: "odd hex length" }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+fn encode_hex(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex.byte((b >> 4).to_u64()) & 127)
+        out.push_byte(hex.byte((b & 15).to_u64()) & 127)
+    }
+    out
+}
+
+fn cmd_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let add_special = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--no-special-tokens" {
+            add_special = false
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: batch needs a tokenizer path")
+        return 2
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let data = read_stdin() catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let out = ""
+    for line in data.lines() {
+        let bytes = decode_hex(line) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+        let text = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("btok: invalid UTF-8 in batch input"); return 1 },
+        }
+        let ids = tok.encode_with(text, add_special)
+        let rec = EncodeOut { ids: ids.clone(), count: ids.len() }
+        out.push(std.json.encode(rec))
+        out.push("
+")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_batch_decode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let skip_special = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--keep-special-tokens" {
+            skip_special = false
+        } else if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: batch-decode needs a tokenizer path")
+        return 2
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let data = read_stdin() catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let out = ""
+    for line in data.lines() {
+        let ids = parse_ids(line) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+        let text = tok.decode_with(ids, skip_special)
+        let raw = std.bytes.of_str(text)
+        out.push(encode_hex(raw.view_of()))
+        out.push("
+")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+    let cmd = args[0].clone()
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("btok 0.1.0\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if cmd == "encode" {
+        return cmd_encode(args)
+    }
+    if cmd == "decode" {
+        return cmd_decode(args)
+    }
+    if cmd == "count" {
+        return cmd_count(args)
+    }
+    if cmd == "info" {
+        return cmd_info(args)
+    }
+    if cmd == "batch" {
+        return cmd_batch(args)
+    }
+    if cmd == "batch-decode" {
+        return cmd_batch_decode(args)
+    }
+    std.sys.Stdio.eprintln("btok: unknown command '$cmd'")
+    std.sys.Stdio.eprintln(usage_text())
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    run_cli()
+}

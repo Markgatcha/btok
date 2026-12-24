@@ -1,0 +1,448 @@
+namespace btok
+
+fn parse_behavior(s: str) -> SplitBehavior {
+    if s == "Removed" {
+        return SplitBehavior.Removed
+    }
+    if s == "MergedWithPrevious" {
+        return SplitBehavior.MergedWithPrevious
+    }
+    if s == "MergedWithNext" {
+        return SplitBehavior.MergedWithNext
+    }
+    if s == "Contiguous" {
+        return SplitBehavior.Contiguous
+    }
+    SplitBehavior.Isolated
+}
+
+fn escape_regex_literal(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' || c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' || c == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn parse_normalizer(cur: std.json.Cursor) -> Normalizer fails { std.json.Bad, Error } {
+    if cur.kind()? is .Null {
+        return Normalizer.Empty
+    }
+    let ty = cur.str_or("type", "")?
+    if ty == "BertNormalizer" {
+        let clean_text = cur.bool_or("clean_text", true)?
+        let handle_chinese = cur.bool_or("handle_chinese_chars", true)?
+        let lowercase = cur.bool_or("lowercase", true)?
+        let strip_opt = cur.opt_bool("strip_accents")?
+        let strip = if strip_opt is .Some(v) { v } else { lowercase }
+        return Normalizer.Bert { clean_text, handle_chinese, lowercase, strip_accents: strip }
+    }
+    if ty == "Sequence" {
+        let items: Vec<Normalizer> = []
+        let seq = cur.field("normalizers")?
+        let it = seq
+        while (it.next_elem()?) is .Some(el) {
+            items.push(parse_normalizer(el)?)
+        }
+        return Normalizer.Sequence(items)
+    }
+    if ty == "Lowercase" {
+        return Normalizer.Lowercase
+    }
+    if ty == "StripAccents" {
+        return Normalizer.StripAccents
+    }
+    if ty == "Replace" {
+        let pat_cur = cur.field("pattern")?
+        let pat = if pat_cur.opt_str("String")? is .Some(v) { v } else { opt_str_or(pat_cur.opt_str("Regex")?, "") }
+        let content = cur.str_or("content", "")?
+        return Normalizer.Replace { pattern: pat, content }
+    }
+    if ty == "Prepend" {
+        return Normalizer.Prepend { prepend: cur.str_or("prepend", "")? }
+    }
+    fail Error { message: "unsupported normalizer type '$ty'" }
+}
+
+fn parse_pretok(cur: std.json.Cursor) -> PreTok fails { std.json.Bad, Error } {
+    if cur.kind()? is .Null {
+        return PreTok.None
+    }
+    let ty = cur.str_or("type", "")?
+    if ty == "ByteLevel" {
+        let add_prefix_space = cur.bool_or("add_prefix_space", false)?
+        let use_regex = cur.bool_or("use_regex", true)?
+        return PreTok.ByteLevel { add_prefix_space, use_regex }
+    }
+    if ty == "Split" {
+        let pat_cur = cur.field("pattern")?
+        let pattern = ""
+        let is_regex = true
+        if pat_cur.opt_str("Regex")? is .Some(v) {
+            pattern = v
+        } else if pat_cur.opt_str("String")? is .Some(v) {
+            pattern = escape_regex_literal(v)
+            is_regex = false
+        } else {
+            fail Error { message: "Split pattern needs Regex or String" }
+        }
+        let behavior = parse_behavior(cur.str_or("behavior", "Isolated")?)
+        let invert = cur.bool_or("invert", false)?
+        if is_regex && pattern == QWEN2_PATTERN {
+            return PreTok.SplitQwen2 { behavior, invert }
+        }
+        if is_regex && pattern == GPT2_PATTERN {
+            return PreTok.SplitGpt2 { behavior, invert }
+        }
+        let matcher = regex.compile_pcre(pattern) catch {
+            regex.Refused { .. } => fail Error { message: "unsupported Split regex pattern" },
+        }
+        return PreTok.SplitRegex { matcher, behavior, invert }
+    }
+    if ty == "Sequence" {
+        let items: Vec<PreTok> = []
+        let seq = cur.field("pretokenizers")?
+        let it = seq
+        while (it.next_elem()?) is .Some(el) {
+            items.push(parse_pretok(el)?)
+        }
+        return PreTok.Sequence(items)
+    }
+    if ty == "BertPreTokenizer" {
+        return PreTok.Bert
+    }
+    if ty == "WhitespaceSplit" {
+        return PreTok.WhitespaceSplit
+    }
+    if ty == "Whitespace" {
+        return PreTok.Whitespace
+    }
+    if ty == "Punctuation" {
+        let matcher = regex.compile_pcre(r"[\p{P}]") catch {
+            regex.Refused { .. } => fail Error { message: "unsupported Punctuation pre-tokenizer" },
+        }
+        return PreTok.SplitRegex { matcher, behavior: SplitBehavior.Isolated, invert: false }
+    }
+    fail Error { message: "unsupported pre-tokenizer type '$ty'" }
+}
+
+fn parse_post(cur: std.json.Cursor, vocab: Map<str, u32>) -> PostProc fails { std.json.Bad, Error } {
+    if cur.kind()? is .Null {
+        return PostProc.None
+    }
+    let ty = cur.str_or("type", "")?
+    if ty == "ByteLevel" {
+        return PostProc.None
+    }
+    if ty == "TemplateProcessing" {
+        let single: Vec<PostItem> = []
+        let seq = cur.field("single")?
+        let it = seq
+        while (it.next_elem()?) is .Some(el) {
+            if el.opt_field("SpecialToken")? is .Some(st) {
+                let name = st.str_or("id", "")?
+                let id = vocab.get(name) ?? NO_ID
+                if id == NO_ID {
+                    fail Error { message: "post-processor special token '$name' is not in the vocabulary" }
+                }
+                single.push(PostItem.Special(id))
+            } else if el.opt_field("Sequence")? is .Some(_) {
+                single.push(PostItem.Sequence)
+            } else {
+                fail Error { message: "unsupported TemplateProcessing item" }
+            }
+        }
+        return PostProc.Template { single }
+    }
+    if ty == "BertProcessing" {
+        let single: Vec<PostItem> = []
+        let cls = cur.field("cls")?
+        let sep = cur.field("sep")?
+        let cls_id = cls.index(1)?.as_u64()?.to_u32()
+        let sep_id = sep.index(1)?.as_u64()?.to_u32()
+        single.push(PostItem.Special(cls_id))
+        single.push(PostItem.Sequence)
+        single.push(PostItem.Special(sep_id))
+        return PostProc.Template { single }
+    }
+    fail Error { message: "unsupported post-processor type '$ty'" }
+}
+
+fn parse_decoder(cur: std.json.Cursor) -> Decoder fails { std.json.Bad, Error } {
+    if cur.kind()? is .Null {
+        return Decoder.None
+    }
+    let ty = cur.str_or("type", "")?
+    if ty == "ByteLevel" {
+        return Decoder.ByteLevel
+    }
+    if ty == "WordPiece" {
+        let prefix = cur.str_or("prefix", "##")?
+        let cleanup = cur.bool_or("cleanup", true)?
+        return Decoder.WordPiece { prefix, cleanup }
+    }
+    if ty == "Sequence" {
+        let items: Vec<Decoder> = []
+        let seq = cur.field("decoders")?
+        let it = seq
+        while (it.next_elem()?) is .Some(el) {
+            items.push(parse_decoder(el)?)
+        }
+        return Decoder.Sequence(items)
+    }
+    fail Error { message: "unsupported decoder type '$ty'" }
+}
+
+fn parse_vocab(cur: std.json.Cursor, mut id_to_token: Vec<str>) -> Map<str, u32> fails { std.json.Bad } {
+    let vocab: Map<str, u32> = Map.new()
+    let it = cur
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        let id = f.value.as_u64()?
+        let id32 = id.to_u32()
+        while id_to_token.len() <= id {
+            id_to_token.push("")
+        }
+        id_to_token.items.set(id, key.clone())
+        vocab.insert(key, id32)
+    }
+    vocab
+}
+
+fn parse_merges(cur: std.json.Cursor, vocab: Map<str, u32>, prefix_len: u64) -> (Map<u64, u64>, u64) fails { std.json.Bad } {
+    let merges: Map<u64, u64> = Map.new()
+    let count: u64 = 0
+    let rank: u64 = 0
+    let it = cur
+    while (it.next_elem()?) is .Some(el) {
+        let a: str = ""
+        let b: str = ""
+        let ok = true
+        if el.kind()? is .Str {
+            let s = el.as_str()?
+            let sp = s.find(" ") catch { NotFound { .. } => { ok = false; 0 } }
+            if ok {
+                a = s[0..sp].clone()
+                b = s[sp + 1..].clone()
+            }
+        } else if el.kind()? is .Array {
+            let e0 = el.index(0)?
+            let e1 = el.index(1)?
+            a = e0.as_str()?
+            b = e1.as_str()?
+        } else {
+            ok = false
+        }
+        if ok {
+            let ia = vocab.get(a) ?? NO_ID
+            let ib = vocab.get(b) ?? NO_ID
+            let merged = a.clone()
+            if prefix_len > 0 && b.len() >= prefix_len {
+                merged.push(b[prefix_len..])
+            } else {
+                merged.push(b)
+            }
+            let im = vocab.get(merged) ?? NO_ID
+            if ia != NO_ID && ib != NO_ID && im != NO_ID {
+                let key = (ia.to_u64() << 32) | ib.to_u64()
+                let val = (rank << 32) | im.to_u64()
+                merges.insert(key, val)
+                count += 1
+            }
+        }
+        rank += 1
+    }
+    (merges, count)
+}
+
+fn build_byte_tables(vocab: Map<str, u32>) -> ([u32; 324], [u32; 256]) {
+    let byte_char_id: [u32; 324] = [NO_ID; 324]
+    for cp in 0..324 {
+        if CP_TO_BYTE[cp] != 0xFFFF {
+            let s = std.text.from_scalar(cp.to_u32())
+            let id = vocab.get(s) ?? NO_ID
+            byte_char_id[cp] = id
+        }
+    }
+    let byte_fallback_id: [u32; 256] = [NO_ID; 256]
+    for b in 0..256 {
+        let hex = "0123456789ABCDEF"
+        let tok = "<0x"
+        tok.push_byte(hex.byte(b / 16) & 127)
+        tok.push_byte(hex.byte(b % 16) & 127)
+        tok.push(">")
+        byte_fallback_id[b] = vocab.get(tok) ?? NO_ID
+    }
+    (byte_char_id, byte_fallback_id)
+}
+
+fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Error } {
+    let id_to_token: Vec<str> = []
+    let added: Vec<AddedToken> = []
+    if cur.opt_field("added_tokens")? is .Some(ac) {
+        let it = ac
+        while (it.next_elem()?) is .Some(el) {
+            let id = el.u64_or("id", 0)?.to_u32()
+            let content = el.str_or("content", "")?
+            let special = el.bool_or("special", false)?
+            let normalized = el.bool_or("normalized", false)?
+            let single_word = el.bool_or("single_word", false)?
+            let lstrip = el.bool_or("lstrip", false)?
+            let rstrip = el.bool_or("rstrip", false)?
+            added.push(AddedToken { id, content, special, normalized, single_word, lstrip, rstrip })
+        }
+    }
+    let normalizer = if cur.opt_field("normalizer")? is .Some(nc) {
+        parse_normalizer(nc)?
+    } else {
+        Normalizer.Empty
+    }
+    let pretok = if cur.opt_field("pre_tokenizer")? is .Some(pc) {
+        parse_pretok(pc)?
+    } else {
+        PreTok.None
+    }
+    let decoder = if cur.opt_field("decoder")? is .Some(dc) {
+        parse_decoder(dc)?
+    } else {
+        Decoder.None
+    }
+    let model = cur.field("model")?
+    let mty = model.str_or("type", "")?
+    let has_merges = model.opt_field("merges")? is .Some(_)
+    let has_wp_fields = model.opt_field("max_input_chars_per_word")? is .Some(_) || model.opt_field("continuing_subword_prefix")? is .Some(_)
+    if !mty.is_empty() && mty != "BPE" && mty != "WordPiece" {
+        fail Error { message: "unsupported model type '$mty'" }
+    }
+    if mty.is_empty() && !has_merges && !has_wp_fields {
+        fail Error { message: "unsupported model type (missing type and BPE/WordPiece fields)" }
+    }
+    let is_wordpiece = mty == "WordPiece" || (mty.is_empty() && !has_merges && has_wp_fields)
+    let vocab_cur = model.field("vocab")?
+    let vocab = parse_vocab(vocab_cur, mut id_to_token)?
+
+    let kind = if is_wordpiece { ModelKind.WordPiece } else { ModelKind.Bpe }
+    let merges: Map<u64, u64> = Map.new()
+    let merge_count: u64 = 0
+    let bpe_prefix = model.str_or("continuing_subword_prefix", "")?
+    let bpe_suffix = model.str_or("end_of_word_suffix", "")?
+    let ignore_merges = model.bool_or("ignore_merges", false)?
+    let byte_fallback = model.bool_or("byte_fallback", false)?
+    let fuse_unk = model.bool_or("fuse_unk", false)?
+    let unk_token = model.str_or("unk_token", "")?
+    let wp_prefix = model.str_or("continuing_subword_prefix", "##")?
+    let wp_max_chars = model.u64_or("max_input_chars_per_word", 100)?
+    if !is_wordpiece {
+        if model.opt_field("merges")? is .Some(mc) {
+            let r = parse_merges(mc, vocab, bpe_prefix.len())?
+            merges = r.0
+            merge_count = r.1
+        }
+    }
+    let post = if cur.opt_field("post_processor")? is .Some(pc) {
+        parse_post(pc, vocab)?
+    } else {
+        PostProc.None
+    }
+
+    // added tokens join the vocabulary and the id table
+    let added_map: Map<str, u32> = Map.new()
+    for i in 0..added.len() {
+        let at = added[i]
+        let id = at.id.to_u64()
+        while id_to_token.len() <= id {
+            id_to_token.push("")
+        }
+        id_to_token.items.set(id, at.content.clone())
+        if vocab.get_view(at.content) is .None {
+            vocab.insert(at.content.clone(), at.id)
+        }
+        added_map.insert(at.content.clone(), i.to_u32())
+    }
+    let special: Vec<bool> = []
+    for i in 0..id_to_token.len() {
+        special.push(false)
+    }
+    for at in added {
+        if at.special {
+            let id = at.id.to_u64()
+            while special.len() <= id {
+                special.push(false)
+            }
+            special.items.set(id, true)
+        }
+    }
+    let (byte_char_id, byte_fallback_id) = build_byte_tables(vocab)
+    let (added_ac, added_order) = build_added_ac(added)
+
+    let unk_id = if unk_token.is_empty() { NO_ID } else { vocab.get(unk_token) ?? NO_ID }
+    let bos_id = vocab.get("<s>") ?? NO_ID
+    let eos_id = vocab.get("</s>") ?? NO_ID
+
+    let normalizer_name = describe_normalizer(normalizer)
+    let pretok_name = describe_pretok(pretok)
+    let decoder_name = describe_decoder(decoder)
+    let post_name = describe_post(post)
+
+    Tokenizer {
+        kind,
+        vocab,
+        id_to_token,
+        merges,
+        merge_count,
+        byte_char_id,
+        byte_fallback,
+        byte_fallback_id,
+        ignore_merges,
+        fuse_unk,
+        unk_id,
+        unk_token,
+        wp_prefix,
+        wp_max_chars,
+        normalizer,
+        pretok,
+        post,
+        decoder,
+        added,
+        added_ac,
+        added_order,
+        added_map,
+        special,
+        bos_id,
+        eos_id,
+        pad_id: NO_ID,
+        add_bos: false,
+        add_eos: false,
+        bpe_prefix,
+        bpe_suffix,
+        spm_add_space_prefix: false,
+        model_name: if is_wordpiece { "WordPiece" } else { "BPE" },
+        normalizer_name,
+        pretok_name,
+        decoder_name,
+        post_name,
+        source: "tokenizer.json",
+        scores: [],
+        token_types: [],
+        gguf_pre: "",
+    }
+}
+
+pub fn load_json(src: str) -> Tokenizer fails { Error } {
+    let bytes = std.bytes.of_str(src)
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        parse_tokenizer(cur)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid tokenizer.json" },
+        Error { message } => fail Error { message },
+    }
+}

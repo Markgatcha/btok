@@ -1,0 +1,372 @@
+namespace btok
+
+/// Byte-level encode `bytes[lo..hi]` into `out` (cleared first): each byte maps to
+/// its GPT-2 unicode alphabet scalar.
+pub fn byte_level_str(bytes: [u8], lo: u64, hi: u64, mut out: str) {
+    std.text.clear(mut out)
+    let i = lo
+    while i < hi {
+        std.text.push_scalar(mut out, BYTE_TO_CP[bytes[i].to_u64()])
+        i += 1
+    }
+}
+
+/// Byte-level decode one token string into raw bytes (GPT-2 alphabet reversed).
+pub fn byte_level_decode_token(tok: str, mut out: std.bytes.Bytes) {
+    let raw = std.bytes.of_str(tok)
+    let b = raw.view_of()
+    let i: u64 = 0
+    while i < b.len() {
+        let d = decode_at(b, i)
+        i += d.1
+        let cp = d.0
+        if cp < 324 {
+            let by = CP_TO_BYTE[cp.to_u64()]
+            if by != 0xFFFF {
+                out.push_byte(by.to_u8())
+            } else {
+                out.push_byte(' ')
+            }
+        } else {
+            out.push_byte(' ')
+        }
+    }
+}
+
+fn push_pair(t: Tokenizer, sym: Vec<u32>, i: u64, j: u64, mut heap: std.BinaryHeap<u64>) {
+    let a = sym[i]
+    let b = sym[j]
+    let key = (a.to_u64() << 32) | b.to_u64()
+    let v = t.merges.get(key) ?? 0xFFFFFFFFFFFFFFFF
+    if v != 0xFFFFFFFFFFFFFFFF {
+        let rank = (v >> 32).to_u32()
+        let inv = ((0xFFFFFFFF - rank).to_u64() << 32) | (0xFFFFFFFF - i.to_u32()).to_u64()
+        heap.push(inv)
+    }
+}
+
+fn bpe_merge_small(t: Tokenizer, mut sym: Vec<u32>, mut out: Vec<u32>) {
+    let n = sym.len()
+    loop {
+        let best_rank: u32 = 0xFFFFFFFF
+        let best_pos: u64 = 0
+        let best_new: u32 = 0
+        let i: u64 = 0
+        while i + 1 < n {
+            let a = sym[i]
+            let b = sym[i + 1]
+            let key = (a.to_u64() << 32) | b.to_u64()
+            let v = t.merges.get(key) ?? 0xFFFFFFFFFFFFFFFF
+            if v != 0xFFFFFFFFFFFFFFFF {
+                let rank = (v >> 32).to_u32()
+                if rank < best_rank {
+                    best_rank = rank
+                    best_pos = i
+                    best_new = (v & 0xFFFFFFFF).to_u32()
+                }
+            }
+            i += 1
+        }
+        if best_rank == 0xFFFFFFFF {
+            break
+        }
+        sym.items.set(best_pos, best_new)
+        let j = best_pos + 1
+        while j + 1 < n {
+            let tmp = sym[j + 1]
+            sym.items.set(j, tmp)
+            j += 1
+        }
+        sym.truncate(n - 1)
+        n -= 1
+    }
+    for x in sym {
+        out.push(x)
+    }
+}
+
+fn bpe_merge_heap(t: Tokenizer, mut sym: Vec<u32>, mut out: Vec<u32>) {
+    let n = sym.len()
+    let nxt: Vec<u32> = []
+    let prv: Vec<u32> = []
+    for i in 0..n {
+        nxt.push(if i + 1 < n { (i + 1).to_u32() } else { 0xFFFFFFFF })
+        prv.push(if i > 0 { (i - 1).to_u32() } else { 0xFFFFFFFF })
+    }
+    let heap = std.BinaryHeap.new<u64>()
+    for i in 0..(n - 1) {
+        push_pair(t, sym, i, i + 1, mut heap)
+    }
+    while heap.pop() is .Some(inv) {
+        let rank = (0xFFFFFFFF - (inv >> 32)).to_u32()
+        let pos = 0xFFFFFFFF - (inv & 0xFFFFFFFF)
+        let j32 = nxt[pos]
+        if j32 == 0xFFFFFFFE || j32 == 0xFFFFFFFF {
+            continue
+        }
+        let j = j32.to_u64()
+        let a = sym[pos]
+        let b = sym[j]
+        let key = (a.to_u64() << 32) | b.to_u64()
+        let v = t.merges.get(key) ?? 0xFFFFFFFFFFFFFFFF
+        if v == 0xFFFFFFFFFFFFFFFF {
+            continue
+        }
+        let cur_rank = (v >> 32).to_u32()
+        if cur_rank != rank {
+            continue
+        }
+        let new_id = (v & 0xFFFFFFFF).to_u32()
+        sym.items.set(pos, new_id)
+        let after = nxt[j]
+        nxt.items.set(pos, after)
+        if after != 0xFFFFFFFF {
+            prv.items.set(after.to_u64(), pos.to_u32())
+        }
+        nxt.items.set(j, 0xFFFFFFFE)
+        let p32 = prv[pos]
+        if p32 != 0xFFFFFFFF {
+            push_pair(t, sym, p32.to_u64(), pos, mut heap)
+        }
+        if after != 0xFFFFFFFF {
+            push_pair(t, sym, pos, after.to_u64(), mut heap)
+        }
+    }
+    let i: u32 = 0
+    while i != 0xFFFFFFFF {
+        out.push(sym[i.to_u64()])
+        i = nxt[i.to_u64()]
+    }
+}
+
+/// Tokenize one pre-tokenized piece with the BPE model.
+pub fn bpe_piece(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    if lo >= hi {
+        return
+    }
+    if t.ignore_merges {
+        let bl = ""
+        byte_level_str(bytes, lo, hi, mut bl)
+        let hit = t.vocab.get(bl) ?? NO_ID
+        if hit != NO_ID {
+            out.push(hit)
+            return
+        }
+    }
+    if !t.bpe_prefix.is_empty() || !t.bpe_suffix.is_empty() {
+        bpe_piece_affixed(t, bytes, lo, hi, mut out)
+        return
+    }
+    let sym: Vec<u32> = []
+    let i = lo
+    while i < hi {
+        let b = bytes[i]
+        let id = t.byte_char_id[BYTE_TO_CP[b.to_u64()].to_u64()]
+        if id == NO_ID {
+            if t.byte_fallback {
+                let bid = t.byte_fallback_id[b.to_u64()]
+                if bid != NO_ID {
+                    sym.push(bid)
+                }
+            } else if t.unk_id != NO_ID {
+                if !(t.fuse_unk && sym.len() > 0 && sym[sym.len() - 1] == t.unk_id) {
+                    sym.push(t.unk_id)
+                }
+            }
+        } else {
+            sym.push(id)
+        }
+        i += 1
+    }
+    let n = sym.len()
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        out.push(sym[0])
+        return
+    }
+    if n <= 32 {
+        bpe_merge_small(t, mut sym, mut out)
+    } else {
+        bpe_merge_heap(t, mut sym, mut out)
+    }
+}
+
+fn bpe_piece_affixed(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    let bl = ""
+    byte_level_str(bytes, lo, hi, mut bl)
+    let raw = std.bytes.of_str(bl)
+    let b = raw.view_of()
+    let sym: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let d = decode_at(b, i)
+        let is_first = i == 0
+        let is_last = i + d.1 >= b.len()
+        let s = ""
+        if !is_first {
+            s.push(t.bpe_prefix)
+        }
+        std.text.push_scalar(mut s, d.0)
+        if is_last {
+            s.push(t.bpe_suffix)
+        }
+        let id = t.vocab.get(s) ?? NO_ID
+        if id != NO_ID {
+            sym.push(id)
+        } else if t.byte_fallback {
+            let j = i
+            while j < i + d.1 {
+                let bid = t.byte_fallback_id[b[j].to_u64()]
+                if bid != NO_ID {
+                    sym.push(bid)
+                }
+                j += 1
+            }
+        } else if t.unk_id != NO_ID {
+            if !(t.fuse_unk && sym.len() > 0 && sym[sym.len() - 1] == t.unk_id) {
+                sym.push(t.unk_id)
+            }
+        }
+        i += d.1
+    }
+    let n = sym.len()
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        out.push(sym[0])
+        return
+    }
+    if n <= 32 {
+        bpe_merge_small(t, mut sym, mut out)
+    } else {
+        bpe_merge_heap(t, mut sym, mut out)
+    }
+}
+
+fn f32_sort_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000) != 0 {
+        ~bits
+    } else {
+        bits | 0x80000000
+    }
+}
+
+fn spm_push(t: Tokenizer, esc: str, starts: Vec<u64>, nxt: Vec<u32>, left: u64, right: u64, mut heap: std.BinaryHeap<u64>) {
+    let end: u64 = if nxt[right] == 0xFFFFFFFF {
+        esc.len()
+    } else {
+        starts[nxt[right].to_u64()]
+    }
+    let merged = esc[starts[left]..end]
+    let id = t.vocab.get(merged) ?? NO_ID
+    if id != NO_ID && id.to_u64() < t.scores.len() {
+        let key = (f32_sort_key(t.scores[id.to_u64()]).to_u64() << 32) | (0xFFFFFFFF - left.to_u32()).to_u64()
+        heap.push(key)
+    }
+}
+
+/// SentencePiece-style BPE (GGUF model "llama"): spaces become U+2581, the
+/// highest-score adjacent pair merges first, unknown symbols fall back to
+/// `<0xXX>` byte tokens.
+pub fn spm_piece(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    if lo >= hi {
+        return
+    }
+    let esc = ""
+    if t.spm_add_space_prefix && bytes[lo] != ' ' {
+        std.text.push_scalar(mut esc, 0x2581)
+    }
+    let i = lo
+    while i < hi {
+        let d = decode_at(bytes, i)
+        i += d.1
+        if d.0 == ' ' {
+            std.text.push_scalar(mut esc, 0x2581)
+        } else {
+            std.text.push_scalar(mut esc, d.0)
+        }
+    }
+    let raw = std.bytes.of_str(esc)
+    let b = raw.view_of()
+    let starts: Vec<u64> = []
+    let sym: Vec<u32> = []
+    let j: u64 = 0
+    while j < b.len() {
+        starts.push(j)
+        let d = decode_at(b, j)
+        let s = esc[j..j + d.1]
+        sym.push(t.vocab.get(s) ?? NO_ID)
+        j += d.1
+    }
+    let n = sym.len()
+    if n == 0 {
+        return
+    }
+    let nxt: Vec<u32> = []
+    let prv: Vec<u32> = []
+    for k in 0..n {
+        nxt.push(if k + 1 < n { (k + 1).to_u32() } else { 0xFFFFFFFF })
+        prv.push(if k > 0 { (k - 1).to_u32() } else { 0xFFFFFFFF })
+    }
+    let heap = std.BinaryHeap.new<u64>()
+    for k in 0..(n - 1) {
+        spm_push(t, esc, starts, nxt, k, k + 1, mut heap)
+    }
+    while heap.pop() is .Some(key) {
+        let left = 0xFFFFFFFF - (key & 0xFFFFFFFF)
+        let r32 = nxt[left]
+        if r32 == 0xFFFFFFFE || r32 == 0xFFFFFFFF {
+            continue
+        }
+        let right = r32.to_u64()
+        let end: u64 = if nxt[right] == 0xFFFFFFFF { esc.len() } else { starts[nxt[right].to_u64()] }
+        let merged = esc[starts[left]..end]
+        let id = t.vocab.get(merged) ?? NO_ID
+        if id == NO_ID || id.to_u64() >= t.scores.len() {
+            continue
+        }
+        let cur_key = (f32_sort_key(t.scores[id.to_u64()]).to_u64() << 32) | (0xFFFFFFFF - left.to_u32()).to_u64()
+        if cur_key != key {
+            continue
+        }
+        sym.items.set(left, id)
+        let after = nxt[right]
+        nxt.items.set(left, after)
+        if after != 0xFFFFFFFF {
+            prv.items.set(after.to_u64(), left.to_u32())
+        }
+        nxt.items.set(right, 0xFFFFFFFE)
+        let p32 = prv[left]
+        if p32 != 0xFFFFFFFF {
+            spm_push(t, esc, starts, nxt, p32.to_u64(), left, mut heap)
+        }
+        if after != 0xFFFFFFFF {
+            spm_push(t, esc, starts, nxt, left, after.to_u64(), mut heap)
+        }
+    }
+    let k: u32 = 0
+    while k != 0xFFFFFFFF {
+        let ku = k.to_u64()
+        let id = sym[ku]
+        if id != NO_ID {
+            out.push(id)
+        } else {
+            let end: u64 = if nxt[ku] == 0xFFFFFFFF { esc.len() } else { starts[nxt[ku].to_u64()] }
+            let p = starts[ku]
+            while p < end {
+                let bid = t.byte_fallback_id[b[p].to_u64()]
+                if bid != NO_ID {
+                    out.push(bid)
+                } else if t.unk_id != NO_ID {
+                    out.push(t.unk_id)
+                }
+                p += 1
+            }
+        }
+        k = nxt[ku]
+    }
+}

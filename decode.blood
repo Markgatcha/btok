@@ -1,0 +1,106 @@
+namespace btok
+
+fn decode_byte_level(toks: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for tok in toks {
+        let raw = std.bytes.of_str(tok)
+        let b = raw.view_of()
+        let ok = true
+        let i: u64 = 0
+        while i < b.len() {
+            let d = decode_at(b, i)
+            i += d.1
+            if d.0 >= 324 || CP_TO_BYTE[d.0.to_u64()] == 0xFFFF {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let j: u64 = 0
+            while j < b.len() {
+                let d = decode_at(b, j)
+                j += d.1
+                out.push_byte(CP_TO_BYTE[d.0.to_u64()].to_u8())
+            }
+        } else {
+            out.push_bytes(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+fn wp_cleanup(s: str) -> str {
+    let r = s.replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" ,", ",")
+    r = r.replace(" ' ", "'").replace(" n't", "n't").replace(" 'm", "'m").replace(" do not", " don't")
+    r = r.replace(" 's", "'s").replace(" 've", "'ve").replace(" 're", "'re")
+    r
+}
+
+fn decode_wordpiece(toks: Vec<str>, prefix: str, cleanup: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    for tok in toks {
+        let piece = ""
+        if i != 0 {
+            if tok.starts_with(prefix) {
+                piece = tok[prefix.len()..].clone()
+            } else {
+                piece = " "
+                piece.push(tok)
+            }
+        } else {
+            piece = tok.clone()
+        }
+        if cleanup {
+            piece = wp_cleanup(piece)
+        }
+        out.push(piece)
+        i += 1
+    }
+    out
+}
+
+fn decode_chain(d: Decoder, move toks: Vec<str>) -> str {
+    match d {
+        Decoder.None => std.text.join(toks, " "),
+        Decoder.ByteLevel => decode_byte_level(toks),
+        Decoder.WordPiece { prefix, cleanup } => decode_wordpiece(toks, prefix, cleanup),
+        Decoder.Spm { add_space_prefix } => {
+            let joined = std.text.join(toks, "")
+            let s = joined.replace("▁", " ")
+            if add_space_prefix && s.starts_with(" ") {
+                s[1..].clone()
+            } else {
+                s
+            }
+        },
+        Decoder.Sequence(items) => {
+            let cur = toks
+            for item in items {
+                let one: Vec<str> = []
+                one.push(decode_chain(item, move cur))
+                cur = one
+            }
+            std.text.join(cur, "")
+        },
+    }
+}
+
+pub fn decode_ids(t: Tokenizer, ids: Vec<u32>, skip_special: bool) -> str {
+    let toks: Vec<str> = []
+    for id in ids {
+        let i = id.to_u64()
+        if i >= t.id_to_token.len() {
+            continue
+        }
+        if skip_special && i < t.special.len() && t.special[i] {
+            continue
+        }
+        let s = t.id_to_token[i]
+        if s.is_empty() {
+            continue
+        }
+        toks.push(s.clone())
+    }
+    decode_chain(t.decoder, move toks)
+}

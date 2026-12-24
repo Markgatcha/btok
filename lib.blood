@@ -1,0 +1,302 @@
+namespace btok
+
+pub const VERSION: str = "0.1.0"
+
+/// Sentinel for "no token id" in fields that are `u32` for compactness.
+pub const NO_ID: u32 = 0xFFFFFFFF
+
+/// A load or runtime error. `message` is a human-readable one-line description.
+pub struct Error {
+    pub message: str,
+}
+
+pub fn Error.format(e: Error) -> str {
+    e.message.clone()
+}
+
+pub enum ModelKind {
+    Bpe
+    WordPiece
+    Spm
+}
+
+pub enum Normalizer {
+    Empty
+    Bert { clean_text: bool, handle_chinese: bool, lowercase: bool, strip_accents: bool }
+    Sequence(Vec<Normalizer>)
+    Lowercase
+    StripAccents
+    Replace { pattern: str, content: str }
+    Prepend { prepend: str }
+}
+
+pub enum SplitBehavior {
+    Isolated
+    Removed
+    MergedWithPrevious
+    MergedWithNext
+    Contiguous
+}
+
+pub enum PreTok {
+    None
+    ByteLevel { add_prefix_space: bool, use_regex: bool }
+    SplitQwen2 { behavior: SplitBehavior, invert: bool }
+    SplitGpt2 { behavior: SplitBehavior, invert: bool }
+    SplitRegex { matcher: regex.PcreMatcher, behavior: SplitBehavior, invert: bool }
+    Bert
+    Sequence(Vec<PreTok>)
+    Whitespace
+    WhitespaceSplit
+}
+
+pub enum PostItem {
+    Special(u32)
+    Sequence
+}
+
+pub enum PostProc {
+    None
+    Template { single: Vec<PostItem> }
+}
+
+pub enum Decoder {
+    None
+    ByteLevel
+    WordPiece { prefix: str, cleanup: bool }
+    Spm { add_space_prefix: bool }
+    Sequence(Vec<Decoder>)
+}
+
+pub struct AddedToken {
+    pub id: u32
+    pub content: str
+    pub special: bool
+    pub normalized: bool
+    pub single_word: bool
+    pub lstrip: bool
+    pub rstrip: bool
+}
+
+/// A loaded tokenizer: vocabulary, merge table, normalizer, pre-tokenizer,
+/// post-processor, decoder and added tokens. Build one with `load` (HF
+/// `tokenizer.json`) or `load_gguf` (GGUF metadata).
+pub struct Tokenizer {
+    pub kind: ModelKind,
+    vocab: Map<str, u32>,
+    id_to_token: Vec<str>,
+    merges: Map<u64, u64>,
+    merge_count: u64,
+    byte_char_id: [u32; 324],
+    byte_fallback: bool,
+    byte_fallback_id: [u32; 256],
+    ignore_merges: bool,
+    fuse_unk: bool,
+    unk_id: u32,
+    unk_token: str,
+    wp_prefix: str,
+    wp_max_chars: u64,
+    normalizer: Normalizer,
+    pretok: PreTok,
+    post: PostProc,
+    decoder: Decoder,
+    added: Vec<AddedToken>,
+    added_ac: Option<regex.AhoCorasick>,
+    added_order: Vec<u32>,
+    added_map: Map<str, u32>,
+    special: Vec<bool>,
+    bpe_prefix: str,
+    bpe_suffix: str,
+    spm_add_space_prefix: bool,
+    bos_id: u32,
+    eos_id: u32,
+    pad_id: u32,
+    add_bos: bool,
+    add_eos: bool,
+    model_name: str,
+    normalizer_name: str,
+    pretok_name: str,
+    decoder_name: str,
+    post_name: str,
+    source: str,
+    scores: Vec<f32>,
+    token_types: Vec<u32>,
+    gguf_pre: str,
+}
+
+/// Summary returned by `Tokenizer.info`.
+pub struct Info {
+    pub source: str
+    pub model: str
+    pub vocab_size: u64
+    pub merges: u64
+    pub added_tokens: u64
+    pub special_tokens: u64
+    pub bos_id: i64
+    pub eos_id: i64
+    pub unk_id: i64
+    pub pad_id: i64
+    pub normalizer: str
+    pub pre_tokenizer: str
+    pub decoder: str
+    pub post_processor: str
+}
+
+/// Load a HuggingFace `tokenizer.json` file.
+pub fn load(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read tokenizer file '$path'" },
+        std.Malformed { .. } => fail Error { message: "tokenizer file '$path' is not valid UTF-8" },
+    }
+    load_json(src)?
+}
+
+/// Load a tokenizer from GGUF metadata (`tokenizer.ggml.*` keys). Only the
+/// header prefix is read, so multi-gigabyte model files load quickly.
+pub fn load_gguf(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    load_gguf_file(path)?
+}
+
+/// Load a tokenizer from either a GGUF file (magic `GGUF`) or a JSON file.
+pub fn load_auto(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot open tokenizer file '$path'" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(4)
+    let got = std.sys.Fs.read_at(fd, 0, 4, mut head) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read tokenizer file '$path'" },
+    }
+    if got == 4 && head.view_of()[0] == 'G' && head.view_of()[1] == 'G' && head.view_of()[2] == 'U' && head.view_of()[3] == 'F' {
+        return load_gguf(path)?
+    }
+    load(path)?
+}
+
+/// Encode `text` to token ids, applying the post-processor (e.g. BERT's
+/// `[CLS] ... [SEP]`) the way HuggingFace `tokenizer.encode(text)` does.
+pub fn encode(t: Tokenizer, text: str) -> Vec<u32> {
+    t.encode(text)
+}
+
+/// Decode token ids to text, skipping special tokens the way HuggingFace
+/// `tokenizer.decode(ids)` does by default.
+pub fn decode(t: Tokenizer, ids: Vec<u32>) -> str {
+    t.decode(ids)
+}
+
+/// Number of token ids `encode` produces for `text`.
+pub fn count(t: Tokenizer, text: str) -> u64 {
+    t.count(text)
+}
+
+/// Vocabulary and configuration summary.
+pub fn info(t: Tokenizer) -> Info {
+    t.info()
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    t.encode_with(text, true)
+}
+
+pub fn Tokenizer.encode_with(t: Tokenizer, text: str, add_special_tokens: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    encode_into(t, text, add_special_tokens, mut out)
+    out
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: Vec<u32>) -> str {
+    t.decode_with(ids, true)
+}
+
+pub fn Tokenizer.decode_with(t: Tokenizer, ids: Vec<u32>, skip_special_tokens: bool) -> str {
+    decode_ids(t, ids, skip_special_tokens)
+}
+
+pub fn Tokenizer.count(t: Tokenizer, text: str) -> u64 {
+    t.encode(text).len()
+}
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.vocab.len()
+}
+
+pub fn Tokenizer.token_to_id(t: Tokenizer, token: str) -> Option<u32> {
+    if t.vocab.get_view(token) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+pub fn Tokenizer.id_to_token(t: Tokenizer, id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < t.id_to_token.len() {
+        let s = t.id_to_token[i]
+        if !s.is_empty() {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool {
+    let i = id.to_u64()
+    i < t.special.len() && t.special[i]
+}
+
+pub fn Tokenizer.bos_id(t: Tokenizer) -> Option<u32> {
+    if t.bos_id == NO_ID { .None } else { .Some(t.bos_id) }
+}
+
+pub fn Tokenizer.eos_id(t: Tokenizer) -> Option<u32> {
+    if t.eos_id == NO_ID { .None } else { .Some(t.eos_id) }
+}
+
+pub fn Tokenizer.unk_id(t: Tokenizer) -> Option<u32> {
+    if t.unk_id == NO_ID { .None } else { .Some(t.unk_id) }
+}
+
+pub fn Tokenizer.pad_id(t: Tokenizer) -> Option<u32> {
+    if t.pad_id == NO_ID { .None } else { .Some(t.pad_id) }
+}
+
+pub fn Tokenizer.info(t: Tokenizer) -> Info {
+    let specials: u64 = 0
+    for i in 0..t.special.len() {
+        if t.special[i] {
+            specials += 1
+        }
+    }
+    Info {
+        source: t.source.clone(),
+        model: t.model_name.clone(),
+        vocab_size: t.vocab.len(),
+        merges: t.merge_count,
+        added_tokens: t.added.len(),
+        special_tokens: specials,
+        bos_id: id_or_neg(t.bos_id),
+        eos_id: id_or_neg(t.eos_id),
+        unk_id: id_or_neg(t.unk_id),
+        pad_id: id_or_neg(t.pad_id),
+        normalizer: t.normalizer_name.clone(),
+        pre_tokenizer: t.pretok_name.clone(),
+        decoder: t.decoder_name.clone(),
+        post_processor: t.post_name.clone(),
+    }
+}
+
+fn id_or_neg(id: u32) -> i64 {
+    if id == NO_ID { -1 } else { id.to_i64() }
+}
+
+pub fn opt_str_or(o: Option<str>, d: str) -> str {
+    if o is .Some(v) { v.clone() } else { d.clone() }
+}
+
+pub fn opt_u32_or(o: Option<u32>, d: u32) -> u32 {
+    if o is .Some(v) { v } else { d }
+}
+
+pub fn opt_bool_or(o: Option<bool>, d: bool) -> bool {
+    if o is .Some(v) { v } else { d }
+}
