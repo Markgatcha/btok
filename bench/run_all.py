@@ -36,6 +36,12 @@ MODELS = {
     "gpt2": "https://huggingface.co/openai-community/gpt2/resolve/main/tokenizer.json",
     "bert": "https://huggingface.co/google-bert/bert-base-uncased/resolve/main/tokenizer.json",
     "dory2": "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4/resolve/main/tokenizer.json",
+    "deepseek": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/main/tokenizer.json",
+    "qwen4": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer-compat/tokenizer.json",
+    "glm": "https://huggingface.co/zai-org/GLM-5.4/resolve/main/tokenizer.json",
+    "gemma4": "https://huggingface.co/google/gemma-4-E2B-it/resolve/main/tokenizer.json",
+    "muse": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/main/tokenizer.json",
+    "lfm3": "https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/main/tokenizer.json",
 }
 
 NUMERIC = ("load_ns", "encode_ns", "decode_ns", "encode_mb_s", "decode_mb_s", "encode_tokens_s", "decode_tokens_s", "bytes", "tokens")

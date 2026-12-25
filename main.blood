@@ -11,7 +11,7 @@ pub struct DecodeOut {
     pub text: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct CountOut {
     pub count: u64,
 }
@@ -32,10 +32,52 @@ pub struct InfoOut {
     pub pre_tokenizer: str,
     pub decoder: str,
     pub post_processor: str,
+    pub truncation: str,
+    pub padding: str,
+}
+
+struct EncodeOpts {
+    json: bool,
+    add_special: bool,
+    pair: Option<str>,
+    has_trunc: bool,
+    max_length: u64,
+    trunc_strategy: str,
+    trunc_direction: str,
+    stride: u64,
+    has_pad: bool,
+    has_pad_id: bool,
+    has_pad_token: bool,
+    pad_to: u64,
+    pad_id: u32,
+    pad_token: str,
+    pad_direction: str,
+    pad_to_multiple_of: u64,
+}
+
+fn default_opts() -> EncodeOpts {
+    EncodeOpts {
+        json: false,
+        add_special: true,
+        pair: .None,
+        has_trunc: false,
+        max_length: 0,
+        trunc_strategy: "longest_first",
+        trunc_direction: "right",
+        stride: 0,
+        has_pad: false,
+        has_pad_id: false,
+        has_pad_token: false,
+        pad_to: 0,
+        pad_id: 0,
+        pad_token: "[PAD]",
+        pad_direction: "right",
+        pad_to_multiple_of: 0,
+    }
 }
 
 fn usage_text() -> str {
-    "btok 0.1.0 - HuggingFace-compatible tokenizer (BPE / WordPiece / GGUF)\n\nusage:\n  btok encode <tokenizer> <text|-> [--json] [--no-special-tokens]\n  btok decode <tokenizer> <ids...|-> [--json] [--keep-special-tokens]\n  btok count <tokenizer> <text|-> [--json] [--no-special-tokens]\n  btok info <tokenizer> [--json]\n  btok --version\n  btok --help\n\n<tokenizer> is a HuggingFace tokenizer.json or a GGUF file (auto-detected).\n<text|-> reads text from stdin when the argument is '-' or omitted.\ndecode reads whitespace- or comma-separated ids from stdin when the ids argument is '-'.\nexit codes: 0 success, 1 tokenizer/input error, 2 usage error\n"
+    "btok 0.2.0 - HuggingFace-compatible tokenizer (BPE / WordPiece / Unigram / GGUF)\n\nusage:\n  btok encode <tokenizer> <text|-> [--pair <text>] [--json] [--no-special-tokens]\n              [--max-length N | --truncation N]\n              [--truncation-strategy longest_first|only_first|only_second]\n              [--truncation-direction right|left] [--stride N]\n              [--pad-to N | --padding N] [--pad-id N] [--pad-token S]\n              [--pad-direction right|left] [--pad-to-multiple-of N]\n  btok decode <tokenizer> <ids...|-> [--json] [--keep-special-tokens]\n  btok count <tokenizer> <text|-> [--pair <text>] [--json] [--no-special-tokens]\n             [--max-length N] [--pad-to N] ...\n  btok info <tokenizer> [--json]\n  btok --version\n  btok --help\n\n<tokenizer> is a HuggingFace tokenizer.json or a GGUF file (auto-detected).\n<text|-> reads text from stdin when the argument is '-' or omitted.\ndecode reads whitespace- or comma-separated ids from stdin when the ids argument is '-'.\nexit codes: 0 success, 1 tokenizer/input error, 2 usage error\n"
 }
 
 fn read_stdin() -> str needs { std.sys.Stdio } fails { Error } {
@@ -48,6 +90,136 @@ fn read_stdin() -> str needs { std.sys.Stdio } fails { Error } {
 
 fn load_tok(path: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
     load_auto(path)?
+}
+
+fn parse_u64_arg(v: str, what: str) -> u64 fails { Error } {
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } => fail Error { message: "invalid $what '$v'" },
+        std.Overflow { .. } => fail Error { message: "$what out of range '$v'" },
+    }
+}
+
+fn apply_encode_flag(mut opts: EncodeOpts, args: Vec<str>, i: u64) -> (bool, u64) fails { Error } {
+    let a = args[i]
+    if a == "--json" {
+        opts.json = true
+        return (true, i)
+    }
+    if a == "--no-special-tokens" {
+        opts.add_special = false
+        return (true, i)
+    }
+    if a == "--max-length" || a == "--truncation" {
+        if i + 1 >= args.len() {
+            fail Error { message: "$a needs a value" }
+        }
+        opts.has_trunc = true
+        opts.max_length = parse_u64_arg(args[i + 1], a)?
+        return (true, i + 1)
+    }
+    if a == "--truncation-strategy" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--truncation-strategy needs a value" }
+        }
+        opts.has_trunc = true
+        opts.trunc_strategy = args[i + 1].clone()
+        return (true, i + 1)
+    }
+    if a == "--truncation-direction" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--truncation-direction needs a value" }
+        }
+        opts.has_trunc = true
+        opts.trunc_direction = args[i + 1].clone()
+        return (true, i + 1)
+    }
+    if a == "--stride" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--stride needs a value" }
+        }
+        opts.stride = parse_u64_arg(args[i + 1], "--stride")?
+        return (true, i + 1)
+    }
+    if a == "--pad-to" || a == "--padding" {
+        if i + 1 >= args.len() {
+            fail Error { message: "$a needs a value" }
+        }
+        opts.has_pad = true
+        opts.pad_to = parse_u64_arg(args[i + 1], a)?
+        return (true, i + 1)
+    }
+    if a == "--pad-id" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--pad-id needs a value" }
+        }
+        opts.has_pad = true
+        opts.has_pad_id = true
+        opts.pad_id = parse_u64_arg(args[i + 1], "--pad-id")?.to_u32()
+        return (true, i + 1)
+    }
+    if a == "--pad-token" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--pad-token needs a value" }
+        }
+        opts.has_pad = true
+        opts.has_pad_token = true
+        opts.pad_token = args[i + 1].clone()
+        return (true, i + 1)
+    }
+    if a == "--pad-direction" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--pad-direction needs a value" }
+        }
+        opts.has_pad = true
+        opts.pad_direction = args[i + 1].clone()
+        return (true, i + 1)
+    }
+    if a == "--pad-to-multiple-of" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--pad-to-multiple-of needs a value" }
+        }
+        opts.has_pad = true
+        opts.pad_to_multiple_of = parse_u64_arg(args[i + 1], "--pad-to-multiple-of")?
+        return (true, i + 1)
+    }
+    if a == "--pair" {
+        if i + 1 >= args.len() {
+            fail Error { message: "--pair needs a value" }
+        }
+        opts.pair = .Some(args[i + 1].clone())
+        return (true, i + 1)
+    }
+    (false, i)
+}
+
+fn configure_tok(move tok: Tokenizer, opts: EncodeOpts) -> Tokenizer fails { Error } {
+    let t = tok
+    if opts.has_trunc {
+        t.enable_truncation(opts.max_length, opts.trunc_strategy, opts.stride, opts.trunc_direction)
+    }
+    if opts.has_pad {
+        let pid = if opts.has_pad_id {
+            opts.pad_id
+        } else if opts.has_pad_token {
+            if t.token_to_id(opts.pad_token) is .Some(v) {
+                v
+            } else {
+                fail Error { message: "unknown pad token '${opts.pad_token}'" }
+            }
+        } else {
+            opts.pad_id
+        }
+        t.enable_padding(opts.pad_to, pid, opts.pad_token, opts.pad_direction, opts.pad_to_multiple_of)
+    }
+    t
+}
+
+fn opt_id_str(o: Option<u32>) -> str {
+    if o is .Some(v) {
+        "$v"
+    } else {
+        "-1"
+    }
 }
 
 fn parse_ids(text: str) -> Vec<u32> fails { Error } {
@@ -91,16 +263,18 @@ fn parse_ids(text: str) -> Vec<u32> fails { Error } {
 fn cmd_encode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok_path = ""
     let text_arg = ""
-    let json = false
-    let add_special = true
+    let opts = default_opts()
     let i: u64 = 1
     while i < args.len() {
+        let r = apply_encode_flag(mut opts, args, i) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 2 },
+        }
+        if r.0 {
+            i = r.1 + 1
+            continue
+        }
         let a = args[i]
-        if a == "--json" {
-            json = true
-        } else if a == "--no-special-tokens" {
-            add_special = false
-        } else if tok_path.is_empty() {
+        if tok_path.is_empty() {
             tok_path = a.clone()
         } else if text_arg.is_empty() {
             text_arg = a.clone()
@@ -124,8 +298,21 @@ fn cmd_encode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok = load_tok(tok_path) catch {
         Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
     }
-    let ids = tok.encode_with(text, add_special)
-    if json {
+    let tok = configure_tok(move tok, opts) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let ids = if opts.pair is .Some(pair_text) {
+        if opts.add_special {
+            tok.encode_pair(text, pair_text)
+        } else {
+            tok.encode_pair_with(text, pair_text, false)
+        }
+    } else if opts.add_special {
+        tok.encode(text)
+    } else {
+        tok.encode_with(text, false)
+    }
+    if opts.json {
         let out = EncodeOut { ids: ids.clone(), count: ids.len() }
         let s = std.json.encode(out)
         s.push("\n")
@@ -205,16 +392,18 @@ fn cmd_decode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 fn cmd_count(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok_path = ""
     let text_arg = ""
-    let json = false
-    let add_special = true
+    let opts = default_opts()
     let i: u64 = 1
     while i < args.len() {
+        let r = apply_encode_flag(mut opts, args, i) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 2 },
+        }
+        if r.0 {
+            i = r.1 + 1
+            continue
+        }
         let a = args[i]
-        if a == "--json" {
-            json = true
-        } else if a == "--no-special-tokens" {
-            add_special = false
-        } else if tok_path.is_empty() {
+        if tok_path.is_empty() {
             tok_path = a.clone()
         } else if text_arg.is_empty() {
             text_arg = a.clone()
@@ -238,8 +427,20 @@ fn cmd_count(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok = load_tok(tok_path) catch {
         Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
     }
-    let n = tok.encode_with(text, add_special).len()
-    if json {
+    let tok = configure_tok(move tok, opts) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let n = if opts.pair is .None && !opts.has_trunc && !opts.has_pad && opts.add_special {
+        tok.count(text)
+    } else {
+        let ids = if opts.pair is .Some(pair_text) {
+            tok.encode_pair_with(text, pair_text, opts.add_special)
+        } else {
+            tok.encode_with(text, opts.add_special)
+        }
+        ids.len()
+    }
+    if opts.json {
         let out = CountOut { count: n }
         let s = std.json.encode(out)
         s.push("\n")
@@ -277,6 +478,8 @@ fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
     }
     let inf = tok.info()
+    let trunc_desc = tok.truncation_desc()
+    let pad_desc = tok.padding_desc()
     if json {
         let out = InfoOut {
             source: inf.source.clone(),
@@ -293,6 +496,8 @@ fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             pre_tokenizer: inf.pre_tokenizer.clone(),
             decoder: inf.decoder.clone(),
             post_processor: inf.post_processor.clone(),
+            truncation: trunc_desc.clone(),
+            padding: pad_desc.clone(),
         }
         let s = std.json.encode(out)
         s.push("\n")
@@ -301,18 +506,20 @@ fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let s = ""
         s.push("source: ${inf.source}\n")
         s.push("model: ${inf.model}\n")
-        s.push("vocab_size: ${inf.vocab_size}\n")
+        s.push("vocab_size: ${tok.vocab_size()}\n")
         s.push("merges: ${inf.merges}\n")
         s.push("added_tokens: ${inf.added_tokens}\n")
         s.push("special_tokens: ${inf.special_tokens}\n")
-        s.push("bos_id: ${inf.bos_id}\n")
-        s.push("eos_id: ${inf.eos_id}\n")
-        s.push("unk_id: ${inf.unk_id}\n")
-        s.push("pad_id: ${inf.pad_id}\n")
+        s.push("bos_id: ${opt_id_str(tok.bos_id())}\n")
+        s.push("eos_id: ${opt_id_str(tok.eos_id())}\n")
+        s.push("unk_id: ${opt_id_str(tok.unk_id())}\n")
+        s.push("pad_id: ${opt_id_str(tok.pad_id())}\n")
         s.push("normalizer: ${inf.normalizer}\n")
         s.push("pre_tokenizer: ${inf.pre_tokenizer}\n")
         s.push("decoder: ${inf.decoder}\n")
         s.push("post_processor: ${inf.post_processor}\n")
+        s.push("truncation: ${trunc_desc}\n")
+        s.push("padding: ${pad_desc}\n")
         std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => return 1 }
     }
     0
@@ -357,13 +564,18 @@ fn encode_hex(bytes: [u8]) -> str {
 
 fn cmd_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok_path = ""
-    let add_special = true
+    let opts = default_opts()
     let i: u64 = 1
     while i < args.len() {
+        let r = apply_encode_flag(mut opts, args, i) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 2 },
+        }
+        if r.0 {
+            i = r.1 + 1
+            continue
+        }
         let a = args[i]
-        if a == "--no-special-tokens" {
-            add_special = false
-        } else if tok_path.is_empty() {
+        if tok_path.is_empty() {
             tok_path = a.clone()
         } else {
             std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
@@ -378,6 +590,9 @@ fn cmd_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tok = load_tok(tok_path) catch {
         Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
     }
+    let tok = configure_tok(move tok, opts) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
     let data = read_stdin() catch {
         Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
     }
@@ -389,7 +604,72 @@ fn cmd_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let text = std.text.from_utf8(bytes) catch {
             std.Malformed { .. } => { std.sys.Stdio.eprintln("btok: invalid UTF-8 in batch input"); return 1 },
         }
-        let ids = tok.encode_with(text, add_special)
+        let ids = if opts.pair is .Some(pair_text) {
+            tok.encode_pair_with(text, pair_text, opts.add_special)
+        } else {
+            tok.encode_with(text, opts.add_special)
+        }
+        let rec = EncodeOut { ids: ids.clone(), count: ids.len() }
+        out.push(std.json.encode(rec))
+        out.push("
+")
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn cmd_batch_pair(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tok_path = ""
+    let opts = default_opts()
+    let i: u64 = 1
+    while i < args.len() {
+        let r = apply_encode_flag(mut opts, args, i) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 2 },
+        }
+        if r.0 {
+            i = r.1 + 1
+            continue
+        }
+        let a = args[i]
+        if tok_path.is_empty() {
+            tok_path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("btok: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if tok_path.is_empty() {
+        std.sys.Stdio.eprintln("btok: batch-pair needs a tokenizer path")
+        return 2
+    }
+    let tok = load_tok(tok_path) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let tok = configure_tok(move tok, opts) catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let data = read_stdin() catch {
+        Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+    }
+    let out = ""
+    for line in data.lines() {
+        let tab = line.find("\t") catch {
+            NotFound { .. } => { std.sys.Stdio.eprintln("btok: batch-pair line needs two hex fields"); return 1 },
+        }
+        let a_bytes = decode_hex(line[0..tab]) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+        let b_bytes = decode_hex(line[tab + 1..]) catch {
+            Error { message } => { std.sys.Stdio.eprintln("btok: $message"); return 1 },
+        }
+        let text_a = std.text.from_utf8(a_bytes) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("btok: invalid UTF-8 in batch-pair input"); return 1 },
+        }
+        let text_b = std.text.from_utf8(b_bytes) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("btok: invalid UTF-8 in batch-pair input"); return 1 },
+        }
+        let ids = tok.encode_pair_with(text_a, text_b, opts.add_special)
         let rec = EncodeOut { ids: ids.clone(), count: ids.len() }
         out.push(std.json.encode(rec))
         out.push("
@@ -448,7 +728,7 @@ fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     let cmd = args[0].clone()
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
-        std.sys.Stdio.write_out("btok 0.1.0\n") catch { std.sys.IoError { .. } => return 1 }
+        std.sys.Stdio.write_out("btok 0.2.0\n") catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
@@ -469,6 +749,9 @@ fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if cmd == "batch" {
         return cmd_batch(args)
+    }
+    if cmd == "batch-pair" {
+        return cmd_batch_pair(args)
     }
     if cmd == "batch-decode" {
         return cmd_batch_decode(args)

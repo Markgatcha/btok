@@ -80,7 +80,7 @@ pub fn split_added(t: Tokenizer, text: str, raw: [u8], mut out: Vec<u32>) {
         let at = t.added[0]
         let nlen = at.content.len()
         if nlen == 0 {
-            process_segment(t, text, mut out)
+            process_segment(t, text, true, mut out)
             return
         }
         while i + nlen <= n {
@@ -88,7 +88,7 @@ pub fn split_added(t: Tokenizer, text: str, raw: [u8], mut out: Vec<u32>) {
                 if boundary_ok(raw, i, i + nlen, at.single_word) {
                     let gap_end = if at.lstrip { trim_end_ws(raw, pos, i) } else { i }
                     if gap_end > pos {
-                        process_segment(t, text[pos..gap_end], mut out)
+                        process_segment(t, text[pos..gap_end], pos == 0, mut out)
                     }
                     out.push(at.id)
                     pos = i + nlen
@@ -112,7 +112,7 @@ pub fn split_added(t: Tokenizer, text: str, raw: [u8], mut out: Vec<u32>) {
                     if boundary_ok(raw, sp.lo, sp.hi, at.single_word) {
                         let gap_end = if at.lstrip { trim_end_ws(raw, pos, sp.lo) } else { sp.lo }
                         if gap_end > pos {
-                            process_segment(t, text[pos..gap_end], mut out)
+                            process_segment(t, text[pos..gap_end], pos == 0, mut out)
                         }
                         out.push(at.id)
                         pos = sp.hi
@@ -130,10 +130,10 @@ pub fn split_added(t: Tokenizer, text: str, raw: [u8], mut out: Vec<u32>) {
             }
         }
     } else {
-        process_segment(t, text, mut out)
+        process_segment(t, text, true, mut out)
         return
     }
     if pos < n {
-        process_segment(t, text[pos..n], mut out)
+        process_segment(t, text[pos..n], pos == 0, mut out)
     }
 }

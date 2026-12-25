@@ -32,6 +32,22 @@ fn escape_regex_literal(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
+fn parse_prepend_scheme(cur: std.json.Cursor) -> u8 fails { std.json.Bad } {
+    if cur.opt_str("prepend_scheme")? is .Some(v) {
+        if v == "first" {
+            return 1
+        }
+        if v == "never" {
+            return 2
+        }
+        return 0
+    }
+    if cur.opt_bool("add_prefix_space")? is .Some(false) {
+        return 2
+    }
+    0
+}
+
 fn parse_normalizer(cur: std.json.Cursor) -> Normalizer fails { std.json.Bad, Error } {
     if cur.kind()? is .Null {
         return Normalizer.Empty
@@ -60,11 +76,34 @@ fn parse_normalizer(cur: std.json.Cursor) -> Normalizer fails { std.json.Bad, Er
     if ty == "StripAccents" {
         return Normalizer.StripAccents
     }
+    if ty == "NFC" {
+        return Normalizer.NFC
+    }
+    if ty == "NFD" {
+        return Normalizer.NFD
+    }
+    if ty == "NFKC" {
+        return Normalizer.NFKC
+    }
+    if ty == "NFKD" {
+        return Normalizer.NFKD
+    }
+    if ty == "Strip" {
+        return Normalizer.Strip { left: cur.bool_or("strip_left", true)?, right: cur.bool_or("strip_right", true)? }
+    }
     if ty == "Replace" {
         let pat_cur = cur.field("pattern")?
-        let pat = if pat_cur.opt_str("String")? is .Some(v) { v } else { opt_str_or(pat_cur.opt_str("Regex")?, "") }
         let content = cur.str_or("content", "")?
-        return Normalizer.Replace { pattern: pat, content }
+        if pat_cur.opt_str("String")? is .Some(v) {
+            return Normalizer.Replace { pattern: v, content }
+        }
+        if pat_cur.opt_str("Regex")? is .Some(v) {
+            let matcher = regex.compile_pcre(v) catch {
+                regex.Refused { .. } => fail Error { message: "unsupported Replace regex pattern" },
+            }
+            return Normalizer.ReplaceRegex { matcher, content }
+        }
+        return Normalizer.Replace { pattern: "", content }
     }
     if ty == "Prepend" {
         return Normalizer.Prepend { prepend: cur.str_or("prepend", "")? }
@@ -82,30 +121,35 @@ fn parse_pretok(cur: std.json.Cursor) -> PreTok fails { std.json.Bad, Error } {
         let use_regex = cur.bool_or("use_regex", true)?
         return PreTok.ByteLevel { add_prefix_space, use_regex }
     }
+    if ty == "Metaspace" {
+        let replacement = cur.str_or("replacement", "▁")?
+        let prepend_scheme = parse_prepend_scheme(cur)?
+        let split = cur.bool_or("split", true)?
+        return PreTok.Metaspace { replacement, prepend_scheme, split }
+    }
+    if ty == "Digits" {
+        return PreTok.Digits { individual: cur.bool_or("individual_digits", false)? }
+    }
     if ty == "Split" {
         let pat_cur = cur.field("pattern")?
-        let pattern = ""
-        let is_regex = true
-        if pat_cur.opt_str("Regex")? is .Some(v) {
-            pattern = v
-        } else if pat_cur.opt_str("String")? is .Some(v) {
-            pattern = escape_regex_literal(v)
-            is_regex = false
-        } else {
-            fail Error { message: "Split pattern needs Regex or String" }
-        }
         let behavior = parse_behavior(cur.str_or("behavior", "Isolated")?)
         let invert = cur.bool_or("invert", false)?
-        if is_regex && pattern == QWEN2_PATTERN {
-            return PreTok.SplitQwen2 { behavior, invert }
+        if pat_cur.opt_str("String")? is .Some(v) {
+            return PreTok.SplitLiteral { pattern: v, behavior, invert }
         }
-        if is_regex && pattern == GPT2_PATTERN {
-            return PreTok.SplitGpt2 { behavior, invert }
+        if pat_cur.opt_str("Regex")? is .Some(pattern) {
+            if pattern == QWEN2_PATTERN {
+                return PreTok.SplitQwen2 { behavior, invert }
+            }
+            if pattern == GPT2_PATTERN {
+                return PreTok.SplitGpt2 { behavior, invert }
+            }
+            let matcher = regex.compile_pcre(pattern) catch {
+                regex.Refused { .. } => fail Error { message: "unsupported Split regex pattern" },
+            }
+            return PreTok.SplitRegex { matcher, behavior, invert }
         }
-        let matcher = regex.compile_pcre(pattern) catch {
-            regex.Refused { .. } => fail Error { message: "unsupported Split regex pattern" },
-        }
-        return PreTok.SplitRegex { matcher, behavior, invert }
+        fail Error { message: "Split pattern needs Regex or String" }
     }
     if ty == "Sequence" {
         let items: Vec<PreTok> = []
@@ -134,6 +178,31 @@ fn parse_pretok(cur: std.json.Cursor) -> PreTok fails { std.json.Bad, Error } {
     fail Error { message: "unsupported pre-tokenizer type '$ty'" }
 }
 
+fn parse_template_items(cur: std.json.Cursor, vocab: Map<str, u32>) -> Vec<PostItem> fails { std.json.Bad, Error } {
+    let items: Vec<PostItem> = []
+    let it = cur
+    while (it.next_elem()?) is .Some(el) {
+        if el.opt_field("SpecialToken")? is .Some(st) {
+            let name = st.str_or("id", "")?
+            let id = vocab.get(name) ?? NO_ID
+            if id == NO_ID {
+                fail Error { message: "post-processor special token '$name' is not in the vocabulary" }
+            }
+            items.push(PostItem.Special(id))
+        } else if el.opt_field("Sequence")? is .Some(sq) {
+            let sid = sq.str_or("id", "A")?
+            if sid == "B" {
+                items.push(PostItem.SeqB)
+            } else {
+                items.push(PostItem.SeqA)
+            }
+        } else {
+            fail Error { message: "unsupported TemplateProcessing item" }
+        }
+    }
+    items
+}
+
 fn parse_post(cur: std.json.Cursor, vocab: Map<str, u32>) -> PostProc fails { std.json.Bad, Error } {
     if cur.kind()? is .Null {
         return PostProc.None
@@ -143,35 +212,49 @@ fn parse_post(cur: std.json.Cursor, vocab: Map<str, u32>) -> PostProc fails { st
         return PostProc.None
     }
     if ty == "TemplateProcessing" {
-        let single: Vec<PostItem> = []
-        let seq = cur.field("single")?
-        let it = seq
-        while (it.next_elem()?) is .Some(el) {
-            if el.opt_field("SpecialToken")? is .Some(st) {
-                let name = st.str_or("id", "")?
-                let id = vocab.get(name) ?? NO_ID
-                if id == NO_ID {
-                    fail Error { message: "post-processor special token '$name' is not in the vocabulary" }
-                }
-                single.push(PostItem.Special(id))
-            } else if el.opt_field("Sequence")? is .Some(_) {
-                single.push(PostItem.Sequence)
-            } else {
-                fail Error { message: "unsupported TemplateProcessing item" }
+        let single = parse_template_items(cur.field("single")?, vocab)?
+        let pair: Vec<PostItem> = []
+        if cur.opt_field("pair")? is .Some(pc) {
+            if !(pc.kind()? is .Null) {
+                pair = parse_template_items(pc, vocab)?
             }
         }
-        return PostProc.Template { single }
+        return PostProc.Template { single, pair }
     }
-    if ty == "BertProcessing" {
-        let single: Vec<PostItem> = []
+    if ty == "RobertaProcessing" {
         let cls = cur.field("cls")?
         let sep = cur.field("sep")?
         let cls_id = cls.index(1)?.as_u64()?.to_u32()
         let sep_id = sep.index(1)?.as_u64()?.to_u32()
+        let single: Vec<PostItem> = []
         single.push(PostItem.Special(cls_id))
-        single.push(PostItem.Sequence)
+        single.push(PostItem.SeqA)
         single.push(PostItem.Special(sep_id))
-        return PostProc.Template { single }
+        let pair: Vec<PostItem> = []
+        pair.push(PostItem.Special(cls_id))
+        pair.push(PostItem.SeqA)
+        pair.push(PostItem.Special(sep_id))
+        pair.push(PostItem.Special(sep_id))
+        pair.push(PostItem.SeqB)
+        pair.push(PostItem.Special(sep_id))
+        return PostProc.Template { single, pair }
+    }
+    if ty == "BertProcessing" {
+        let cls = cur.field("cls")?
+        let sep = cur.field("sep")?
+        let cls_id = cls.index(1)?.as_u64()?.to_u32()
+        let sep_id = sep.index(1)?.as_u64()?.to_u32()
+        let single: Vec<PostItem> = []
+        single.push(PostItem.Special(cls_id))
+        single.push(PostItem.SeqA)
+        single.push(PostItem.Special(sep_id))
+        let pair: Vec<PostItem> = []
+        pair.push(PostItem.Special(cls_id))
+        pair.push(PostItem.SeqA)
+        pair.push(PostItem.Special(sep_id))
+        pair.push(PostItem.SeqB)
+        pair.push(PostItem.Special(sep_id))
+        return PostProc.Template { single, pair }
     }
     fail Error { message: "unsupported post-processor type '$ty'" }
 }
@@ -189,6 +272,37 @@ fn parse_decoder(cur: std.json.Cursor) -> Decoder fails { std.json.Bad, Error } 
         let cleanup = cur.bool_or("cleanup", true)?
         return Decoder.WordPiece { prefix, cleanup }
     }
+    if ty == "ByteFallback" {
+        return Decoder.ByteFallback
+    }
+    if ty == "Fuse" {
+        return Decoder.Fuse
+    }
+    if ty == "Strip" {
+        let content = cur.str_or("content", " ")?
+        let start = cur.u64_or("start", 0)?
+        let stop = cur.u64_or("stop", 0)?
+        return Decoder.Strip { content, start, stop }
+    }
+    if ty == "Metaspace" {
+        let replacement = cur.str_or("replacement", "▁")?
+        let prepend_scheme = parse_prepend_scheme(cur)?
+        return Decoder.Metaspace { replacement, prepend_scheme }
+    }
+    if ty == "Replace" {
+        let pat_cur = cur.field("pattern")?
+        let content = cur.str_or("content", "")?
+        if pat_cur.opt_str("String")? is .Some(v) {
+            return Decoder.Replace { pattern: v, content }
+        }
+        if pat_cur.opt_str("Regex")? is .Some(v) {
+            let matcher = regex.compile_pcre(v) catch {
+                regex.Refused { .. } => fail Error { message: "unsupported Replace decoder regex pattern" },
+            }
+            return Decoder.ReplaceRegex { matcher, content }
+        }
+        return Decoder.Replace { pattern: "", content }
+    }
     if ty == "Sequence" {
         let items: Vec<Decoder> = []
         let seq = cur.field("decoders")?
@@ -201,6 +315,38 @@ fn parse_decoder(cur: std.json.Cursor) -> Decoder fails { std.json.Bad, Error } 
     fail Error { message: "unsupported decoder type '$ty'" }
 }
 
+fn parse_truncation(cur: std.json.Cursor) -> Option<Truncation> fails { std.json.Bad } {
+    if cur.kind()? is .Null {
+        return .None
+    }
+    let max_length = cur.u64_or("max_length", 512)?
+    let strategy = parse_trunc_strategy(cur.str_or("strategy", "LongestFirst")?)
+    let stride = cur.u64_or("stride", 0)?
+    let direction = parse_trunc_direction(cur.str_or("direction", "Right")?)
+    .Some(Truncation { max_length, strategy, stride, direction })
+}
+
+fn parse_padding(cur: std.json.Cursor) -> Option<Padding> fails { std.json.Bad } {
+    if cur.kind()? is .Null {
+        return .None
+    }
+    let length = cur.u64_or("length", 0)?
+    if cur.opt_field("strategy")? is .Some(sc) {
+        if sc.kind()? is .Object {
+            if sc.opt_field("Fixed")? is .Some(fc) {
+                if !(fc.kind()? is .Null) {
+                    length = fc.as_u64()?
+                }
+            }
+        }
+    }
+    let pad_id = cur.u64_or("pad_id", 0)?.to_u32()
+    let pad_token = cur.str_or("pad_token", "[PAD]")?
+    let direction = parse_pad_direction(cur.str_or("direction", "Right")?)
+    let pad_to_multiple_of = cur.u64_or("pad_to_multiple_of", 0)?
+    .Some(Padding { length, pad_id, pad_token, direction, pad_to_multiple_of })
+}
+
 fn parse_vocab(cur: std.json.Cursor, mut id_to_token: Vec<str>) -> Map<str, u32> fails { std.json.Bad } {
     let vocab: Map<str, u32> = Map.new()
     let it = cur
@@ -208,11 +354,29 @@ fn parse_vocab(cur: std.json.Cursor, mut id_to_token: Vec<str>) -> Map<str, u32>
         let key = f.key_str()?
         let id = f.value.as_u64()?
         let id32 = id.to_u32()
-        while id_to_token.len() <= id {
-            id_to_token.push("")
+        if id_to_token.len() <= id {
+            id_to_token.reserve(id + 1 - id_to_token.len())
+            while id_to_token.len() <= id {
+                id_to_token.push("")
+            }
         }
         id_to_token.items.set(id, key.clone())
         vocab.insert(key, id32)
+    }
+    vocab
+}
+
+fn parse_unigram_vocab(cur: std.json.Cursor, mut id_to_token: Vec<str>, mut scores: Vec<f64>) -> Map<str, u32> fails { std.json.Bad } {
+    let vocab: Map<str, u32> = Map.new()
+    let it = cur
+    let id: u64 = 0
+    while (it.next_elem()?) is .Some(el) {
+        let tok = el.index(0)?.as_str()?
+        let score = el.index(1)?.as_f64()?
+        id_to_token.push(tok.clone())
+        scores.push(score)
+        vocab.insert(tok, id.to_u32())
+        id += 1
     }
     vocab
 }
@@ -315,21 +479,45 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
     } else {
         Decoder.None
     }
+    let truncation: Option<Truncation> = if cur.opt_field("truncation")? is .Some(tc) {
+        parse_truncation(tc)?
+    } else {
+        .None
+    }
+    let padding: Option<Padding> = if cur.opt_field("padding")? is .Some(pc) {
+        parse_padding(pc)?
+    } else {
+        .None
+    }
     let model = cur.field("model")?
     let mty = model.str_or("type", "")?
     let has_merges = model.opt_field("merges")? is .Some(_)
     let has_wp_fields = model.opt_field("max_input_chars_per_word")? is .Some(_) || model.opt_field("continuing_subword_prefix")? is .Some(_)
-    if !mty.is_empty() && mty != "BPE" && mty != "WordPiece" {
+    let vocab_cur = model.field("vocab")?
+    let vocab_is_array = vocab_cur.kind()? is .Array
+    if !mty.is_empty() && mty != "BPE" && mty != "WordPiece" && mty != "Unigram" {
         fail Error { message: "unsupported model type '$mty'" }
     }
-    if mty.is_empty() && !has_merges && !has_wp_fields {
-        fail Error { message: "unsupported model type (missing type and BPE/WordPiece fields)" }
+    let is_unigram = mty == "Unigram" || (mty.is_empty() && vocab_is_array)
+    if mty.is_empty() && !has_merges && !has_wp_fields && !vocab_is_array {
+        fail Error { message: "unsupported model type (missing type and BPE/WordPiece/Unigram fields)" }
     }
-    let is_wordpiece = mty == "WordPiece" || (mty.is_empty() && !has_merges && has_wp_fields)
-    let vocab_cur = model.field("vocab")?
-    let vocab = parse_vocab(vocab_cur, mut id_to_token)?
+    let is_wordpiece = !is_unigram && (mty == "WordPiece" || (mty.is_empty() && !has_merges && has_wp_fields))
 
-    let kind = if is_wordpiece { ModelKind.WordPiece } else { ModelKind.Bpe }
+    let uni_scores: Vec<f64> = []
+    let vocab: Map<str, u32> = if is_unigram {
+        parse_unigram_vocab(vocab_cur, mut id_to_token, mut uni_scores)?
+    } else {
+        parse_vocab(vocab_cur, mut id_to_token)?
+    }
+
+    let kind = if is_unigram {
+        ModelKind.Unigram
+    } else if is_wordpiece {
+        ModelKind.WordPiece
+    } else {
+        ModelKind.Bpe
+    }
     let merges: Map<u64, u64> = Map.new()
     let merge_count: u64 = 0
     let bpe_prefix = model.str_or("continuing_subword_prefix", "")?
@@ -340,26 +528,23 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
     let unk_token = model.str_or("unk_token", "")?
     let wp_prefix = model.str_or("continuing_subword_prefix", "##")?
     let wp_max_chars = model.u64_or("max_input_chars_per_word", 100)?
-    if !is_wordpiece {
+    if !is_wordpiece && !is_unigram {
         if model.opt_field("merges")? is .Some(mc) {
             let r = parse_merges(mc, vocab, bpe_prefix.len())?
             merges = r.0
             merge_count = r.1
         }
     }
-    let post = if cur.opt_field("post_processor")? is .Some(pc) {
-        parse_post(pc, vocab)?
-    } else {
-        PostProc.None
-    }
-
     // added tokens join the vocabulary and the id table
     let added_map: Map<str, u32> = Map.new()
     for i in 0..added.len() {
         let at = added[i]
         let id = at.id.to_u64()
-        while id_to_token.len() <= id {
-            id_to_token.push("")
+        if id_to_token.len() <= id {
+            id_to_token.reserve(id + 1 - id_to_token.len())
+            while id_to_token.len() <= id {
+                id_to_token.push("")
+            }
         }
         id_to_token.items.set(id, at.content.clone())
         if vocab.get_view(at.content) is .None {
@@ -367,15 +552,25 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
         }
         added_map.insert(at.content.clone(), i.to_u32())
     }
+    let post = if cur.opt_field("post_processor")? is .Some(pc) {
+        parse_post(pc, vocab)?
+    } else {
+        PostProc.None
+    }
+
     let special: Vec<bool> = []
+    special.reserve(id_to_token.len())
     for i in 0..id_to_token.len() {
         special.push(false)
     }
     for at in added {
         if at.special {
             let id = at.id.to_u64()
-            while special.len() <= id {
-                special.push(false)
+            if special.len() <= id {
+                special.reserve(id + 1 - special.len())
+                while special.len() <= id {
+                    special.push(false)
+                }
             }
             special.items.set(id, true)
         }
@@ -383,14 +578,50 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
     let (byte_char_id, byte_fallback_id) = build_byte_tables(vocab)
     let (added_ac, added_order) = build_added_ac(added)
 
-    let unk_id = if unk_token.is_empty() { NO_ID } else { vocab.get(unk_token) ?? NO_ID }
+    let unk_id = if is_unigram {
+        if model.opt_u64("unk_id")? is .Some(v) {
+            v.to_u32()
+        } else if unk_token.is_empty() {
+            NO_ID
+        } else {
+            vocab.get(unk_token) ?? NO_ID
+        }
+    } else if unk_token.is_empty() {
+        NO_ID
+    } else {
+        vocab.get(unk_token) ?? NO_ID
+    }
     let bos_id = vocab.get("<s>") ?? NO_ID
     let eos_id = vocab.get("</s>") ?? NO_ID
+
+    let uni_min_score: f64 = 0.0
+    let uni_max_len: u64 = 0
+    if is_unigram {
+        let first = true
+        for s in uni_scores {
+            if first || s < uni_min_score {
+                uni_min_score = s
+                first = false
+            }
+        }
+        for tok in id_to_token {
+            if tok.len() > uni_max_len {
+                uni_max_len = tok.len()
+            }
+        }
+    }
 
     let normalizer_name = describe_normalizer(normalizer)
     let pretok_name = describe_pretok(pretok)
     let decoder_name = describe_decoder(decoder)
     let post_name = describe_post(post)
+    let model_name = if is_unigram {
+        "Unigram"
+    } else if is_wordpiece {
+        "WordPiece"
+    } else {
+        "BPE"
+    }
 
     Tokenizer {
         kind,
@@ -416,15 +647,16 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
         added_order,
         added_map,
         special,
+        bpe_prefix,
+        bpe_suffix,
+        byte_level: pretok_is_byte_level(pretok),
+        spm_add_space_prefix: false,
         bos_id,
         eos_id,
         pad_id: NO_ID,
         add_bos: false,
         add_eos: false,
-        bpe_prefix,
-        bpe_suffix,
-        spm_add_space_prefix: false,
-        model_name: if is_wordpiece { "WordPiece" } else { "BPE" },
+        model_name,
         normalizer_name,
         pretok_name,
         decoder_name,
@@ -433,6 +665,12 @@ fn parse_tokenizer(cur: std.json.Cursor) -> Tokenizer fails { std.json.Bad, Erro
         scores: [],
         token_types: [],
         gguf_pre: "",
+        uni_scores,
+        uni_min_score,
+        uni_max_len,
+        uni_fuse_unk: is_unigram,
+        truncation,
+        padding,
     }
 }
 

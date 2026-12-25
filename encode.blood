@@ -2,8 +2,11 @@ namespace btok
 
 /// Normalize, pre-tokenize and model-tokenize one segment of input (a gap
 /// between added tokens).
-pub fn process_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
+pub fn process_segment(t: Tokenizer, seg: str, at_start: bool, mut out: Vec<u32>) {
     let norm = normalize_text(t.normalizer, seg)
+    if pretok_has_metaspace(t.pretok) {
+        norm = metaspace_transform(t.pretok, norm, at_start)
+    }
     if pretok_adds_prefix(t.pretok) && !norm.starts_with(" ") {
         let prefixed = " "
         prefixed.push(norm)
@@ -21,48 +24,260 @@ pub fn process_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
         match t.kind {
             ModelKind.Bpe => bpe_piece(t, nb, p.0, p.1, mut out),
             ModelKind.WordPiece => wp_piece(t, norm, nb, p.0, p.1, mut out),
+            ModelKind.Unigram => unigram_piece(t, nb, p.0, p.1, mut out),
             ModelKind.Spm => {},
         }
     }
 }
 
-pub fn encode_into(t: Tokenizer, text: str, add_special: bool, mut out: Vec<u32>) {
-    let body: Vec<u32> = []
+fn encode_body(t: Tokenizer, text: str, mut out: Vec<u32>) {
     if t.added.len() == 0 {
-        process_segment(t, text, mut body)
+        process_segment(t, text, true, mut out)
     } else {
         let raw = std.bytes.of_str(text)
-        split_added(t, text, raw.view_of(), mut body)
+        split_added(t, text, raw.view_of(), mut out)
     }
-    if add_special && t.add_bos && t.bos_id != NO_ID {
-        out.push(t.bos_id)
-    }
-    if add_special {
-        match t.post {
-            PostProc.Template { single } => {
-                for item in single {
-                    match item {
-                        PostItem.Special(id) => out.push(id),
-                        PostItem.Sequence => {
-                            for id in body {
-                                out.push(id)
-                            }
-                        },
-                    }
+}
+
+fn post_added_count(post: PostProc, is_pair: bool) -> u64 {
+    match post {
+        PostProc.None => 0,
+        PostProc.Template { single, pair } => {
+            let items = if is_pair && pair.len() > 0 { pair } else { single }
+            let n: u64 = 0
+            for item in items {
+                match item {
+                    PostItem.Special(_) => n += 1,
+                    _ => {},
                 }
-            },
-            PostProc.None => {
-                for id in body {
+            }
+            n
+        },
+    }
+}
+
+fn apply_post(post: PostProc, body_a: Vec<u32>, body_b: Vec<u32>, is_pair: bool, mut out: Vec<u32>) {
+    match post {
+        PostProc.None => {
+            for id in body_a {
+                out.push(id)
+            }
+            if is_pair {
+                for id in body_b {
                     out.push(id)
                 }
-            },
+            }
+        },
+        PostProc.Template { single, pair } => {
+            let items = if is_pair && pair.len() > 0 { pair } else { single }
+            for item in items {
+                match item {
+                    PostItem.Special(id) => out.push(id),
+                    PostItem.SeqA => {
+                        for id in body_a {
+                            out.push(id)
+                        }
+                    },
+                    PostItem.SeqB => {
+                        for id in body_b {
+                            out.push(id)
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+fn truncate_ids(ids: Vec<u32>, max_len: u64, direction: TruncDirection) -> Vec<u32> {
+    let n = ids.len()
+    if max_len >= n {
+        return ids.clone()
+    }
+    let out: Vec<u32> = []
+    if max_len == 0 {
+        return out
+    }
+    if direction is TruncDirection.Left {
+        let start = n - max_len
+        let i = start
+        while i < n {
+            out.push(ids[i])
+            i += 1
         }
     } else {
-        for id in body {
+        let i: u64 = 0
+        while i < max_len {
+            out.push(ids[i])
+            i += 1
+        }
+    }
+    out
+}
+
+fn truncate_pair(move a: Vec<u32>, move b: Vec<u32>, params: Truncation) -> (Vec<u32>, Vec<u32>) {
+    let total = a.len() + b.len()
+    if params.max_length == 0 {
+        return (truncate_ids(a, 0, params.direction), truncate_ids(b, 0, params.direction))
+    }
+    if total <= params.max_length {
+        return (a, b)
+    }
+    let to_remove = total - params.max_length
+    match params.strategy {
+        TruncStrategy.LongestFirst => {
+            let n1 = a.len()
+            let n2 = b.len()
+            let swap = false
+            if n1 > n2 {
+                swap = true
+                let tmp = n1
+                n1 = n2
+                n2 = tmp
+            }
+            if n1 > params.max_length {
+                n2 = n1
+            } else {
+                let rem = params.max_length - n1
+                n2 = if n1 > rem { n1 } else { rem }
+            }
+            if n1 + n2 > params.max_length {
+                n1 = params.max_length / 2
+                n2 = n1 + params.max_length % 2
+            }
+            if swap {
+                let tmp = n1
+                n1 = n2
+                n2 = tmp
+            }
+            (truncate_ids(a, n1, params.direction), truncate_ids(b, n2, params.direction))
+        },
+        TruncStrategy.OnlyFirst => {
+            let target_len = a.len()
+            if target_len > to_remove {
+                (truncate_ids(a, target_len - to_remove, params.direction), b)
+            } else {
+                (truncate_ids(a, 0, params.direction), b)
+            }
+        },
+        TruncStrategy.OnlySecond => {
+            let target_len = b.len()
+            if target_len > to_remove {
+                (a, truncate_ids(b, target_len - to_remove, params.direction))
+            } else {
+                (a, truncate_ids(b, 0, params.direction))
+            }
+        },
+    }
+}
+
+fn pad_ids(ids: Vec<u32>, padding: Padding) -> Vec<u32> {
+    let target = padding.length
+    if target == 0 {
+        target = ids.len()
+    }
+    if padding.pad_to_multiple_of > 0 && target % padding.pad_to_multiple_of > 0 {
+        target += padding.pad_to_multiple_of - target % padding.pad_to_multiple_of
+    }
+    if ids.len() >= target {
+        return ids.clone()
+    }
+    let pad_n = target - ids.len()
+    let out: Vec<u32> = []
+    if padding.direction is PadDirection.Left {
+        let k: u64 = 0
+        while k < pad_n {
+            out.push(padding.pad_id)
+            k += 1
+        }
+        for id in ids {
             out.push(id)
+        }
+    } else {
+        for id in ids {
+            out.push(id)
+        }
+        let k: u64 = 0
+        while k < pad_n {
+            out.push(padding.pad_id)
+            k += 1
+        }
+    }
+    out
+}
+
+pub fn encode_into(t: Tokenizer, text: str, add_special: bool, mut out: Vec<u32>) {
+    let body: Vec<u32> = []
+    encode_body(t, text, mut body)
+    let extra: u64 = 0
+    if add_special {
+        extra += post_added_count(t.post, false)
+        if t.add_bos && t.bos_id != NO_ID {
+            extra += 1
+        }
+        if t.add_eos && t.eos_id != NO_ID {
+            extra += 1
+        }
+    }
+    let body_ids = body
+    if t.truncation is .Some(tr) {
+        let max_body = if tr.max_length > extra { tr.max_length - extra } else { 0 }
+        body_ids = truncate_ids(body_ids, max_body, tr.direction)
+    }
+    let assembled: Vec<u32> = []
+    if add_special && t.add_bos && t.bos_id != NO_ID {
+        assembled.push(t.bos_id)
+    }
+    if add_special {
+        apply_post(t.post, body_ids, [], false, mut assembled)
+    } else {
+        for id in body_ids {
+            assembled.push(id)
         }
     }
     if add_special && t.add_eos && t.eos_id != NO_ID {
-        out.push(t.eos_id)
+        assembled.push(t.eos_id)
+    }
+    let final_ids = assembled
+    if t.padding is .Some(p) {
+        final_ids = pad_ids(final_ids, p)
+    }
+    for id in final_ids {
+        out.push(id)
+    }
+}
+
+pub fn encode_pair_into(t: Tokenizer, text_a: str, text_b: str, add_special: bool, mut out: Vec<u32>) {
+    let body_a: Vec<u32> = []
+    let body_b: Vec<u32> = []
+    encode_body(t, text_a, mut body_a)
+    encode_body(t, text_b, mut body_b)
+    let a = body_a
+    let b = body_b
+    let extra: u64 = if add_special { post_added_count(t.post, true) } else { 0 }
+    if t.truncation is .Some(tr) {
+        let max_body = if tr.max_length > extra { tr.max_length - extra } else { 0 }
+        let params = Truncation { max_length: max_body, strategy: tr.strategy, stride: tr.stride, direction: tr.direction }
+        let r = truncate_pair(move a, move b, params)
+        a = r.0
+        b = r.1
+    }
+    let assembled: Vec<u32> = []
+    if add_special {
+        apply_post(t.post, a, b, true, mut assembled)
+    } else {
+        for id in a {
+            assembled.push(id)
+        }
+        for id in b {
+            assembled.push(id)
+        }
+    }
+    let final_ids = assembled
+    if t.padding is .Some(p) {
+        final_ids = pad_ids(final_ids, p)
+    }
+    for id in final_ids {
+        out.push(id)
     }
 }

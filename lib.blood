@@ -1,6 +1,6 @@
 namespace btok
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// Sentinel for "no token id" in fields that are `u32` for compactness.
 pub const NO_ID: u32 = 0xFFFFFFFF
@@ -14,10 +14,12 @@ pub fn Error.format(e: Error) -> str {
     e.message.clone()
 }
 
+@derive(Copy)
 pub enum ModelKind {
     Bpe
     WordPiece
     Spm
+    Unigram
 }
 
 pub enum Normalizer {
@@ -27,9 +29,16 @@ pub enum Normalizer {
     Lowercase
     StripAccents
     Replace { pattern: str, content: str }
+    ReplaceRegex { matcher: regex.PcreMatcher, content: str }
     Prepend { prepend: str }
+    Strip { left: bool, right: bool }
+    NFC
+    NFD
+    NFKC
+    NFKD
 }
 
+@derive(Copy)
 pub enum SplitBehavior {
     Isolated
     Removed
@@ -44,20 +53,25 @@ pub enum PreTok {
     SplitQwen2 { behavior: SplitBehavior, invert: bool }
     SplitGpt2 { behavior: SplitBehavior, invert: bool }
     SplitRegex { matcher: regex.PcreMatcher, behavior: SplitBehavior, invert: bool }
+    SplitLiteral { pattern: str, behavior: SplitBehavior, invert: bool }
+    Metaspace { replacement: str, prepend_scheme: u8, split: bool }
+    Digits { individual: bool }
     Bert
     Sequence(Vec<PreTok>)
     Whitespace
     WhitespaceSplit
 }
 
+@derive(Copy)
 pub enum PostItem {
     Special(u32)
-    Sequence
+    SeqA
+    SeqB
 }
 
 pub enum PostProc {
     None
-    Template { single: Vec<PostItem> }
+    Template { single: Vec<PostItem>, pair: Vec<PostItem> }
 }
 
 pub enum Decoder {
@@ -65,17 +79,58 @@ pub enum Decoder {
     ByteLevel
     WordPiece { prefix: str, cleanup: bool }
     Spm { add_space_prefix: bool }
+    Replace { pattern: str, content: str }
+    ReplaceRegex { matcher: regex.PcreMatcher, content: str }
+    ByteFallback
+    Fuse
+    Strip { content: str, start: u64, stop: u64 }
+    Metaspace { replacement: str, prepend_scheme: u8 }
     Sequence(Vec<Decoder>)
 }
 
+@derive(Copy)
+pub enum TruncStrategy {
+    LongestFirst
+    OnlyFirst
+    OnlySecond
+}
+
+@derive(Copy)
+pub enum TruncDirection {
+    Left
+    Right
+}
+
+@derive(Copy)
+pub enum PadDirection {
+    Left
+    Right
+}
+
+@derive(Copy)
+pub struct Truncation {
+    pub max_length: u64,
+    pub strategy: TruncStrategy,
+    pub stride: u64,
+    pub direction: TruncDirection,
+}
+
+pub struct Padding {
+    pub length: u64,
+    pub pad_id: u32,
+    pub pad_token: str,
+    pub direction: PadDirection,
+    pub pad_to_multiple_of: u64,
+}
+
 pub struct AddedToken {
-    pub id: u32
-    pub content: str
-    pub special: bool
-    pub normalized: bool
-    pub single_word: bool
-    pub lstrip: bool
-    pub rstrip: bool
+    pub id: u32,
+    pub content: str,
+    pub special: bool,
+    pub normalized: bool,
+    pub single_word: bool,
+    pub lstrip: bool,
+    pub rstrip: bool,
 }
 
 /// A loaded tokenizer: vocabulary, merge table, normalizer, pre-tokenizer,
@@ -107,6 +162,7 @@ pub struct Tokenizer {
     special: Vec<bool>,
     bpe_prefix: str,
     bpe_suffix: str,
+    byte_level: bool,
     spm_add_space_prefix: bool,
     bos_id: u32,
     eos_id: u32,
@@ -122,24 +178,30 @@ pub struct Tokenizer {
     scores: Vec<f32>,
     token_types: Vec<u32>,
     gguf_pre: str,
+    uni_scores: Vec<f64>,
+    uni_min_score: f64,
+    uni_max_len: u64,
+    uni_fuse_unk: bool,
+    truncation: Option<Truncation>,
+    padding: Option<Padding>,
 }
 
 /// Summary returned by `Tokenizer.info`.
 pub struct Info {
-    pub source: str
-    pub model: str
-    pub vocab_size: u64
-    pub merges: u64
-    pub added_tokens: u64
-    pub special_tokens: u64
-    pub bos_id: i64
-    pub eos_id: i64
-    pub unk_id: i64
-    pub pad_id: i64
-    pub normalizer: str
-    pub pre_tokenizer: str
-    pub decoder: str
-    pub post_processor: str
+    pub source: str,
+    pub model: str,
+    pub vocab_size: u64,
+    pub merges: u64,
+    pub added_tokens: u64,
+    pub special_tokens: u64,
+    pub bos_id: i64,
+    pub eos_id: i64,
+    pub unk_id: i64,
+    pub pad_id: i64,
+    pub normalizer: str,
+    pub pre_tokenizer: str,
+    pub decoder: str,
+    pub post_processor: str,
 }
 
 /// Load a HuggingFace `tokenizer.json` file.
@@ -179,6 +241,12 @@ pub fn encode(t: Tokenizer, text: str) -> Vec<u32> {
     t.encode(text)
 }
 
+/// Encode a pair of texts (`text_a`, `text_b`), applying the pair
+/// post-processor template the way HuggingFace `tokenizer.encode(a, b)` does.
+pub fn encode_pair(t: Tokenizer, text_a: str, text_b: str) -> Vec<u32> {
+    t.encode_pair(text_a, text_b)
+}
+
 /// Decode token ids to text, skipping special tokens the way HuggingFace
 /// `tokenizer.decode(ids)` does by default.
 pub fn decode(t: Tokenizer, ids: Vec<u32>) -> str {
@@ -205,6 +273,16 @@ pub fn Tokenizer.encode_with(t: Tokenizer, text: str, add_special_tokens: bool) 
     out
 }
 
+pub fn Tokenizer.encode_pair(t: Tokenizer, text_a: str, text_b: str) -> Vec<u32> {
+    t.encode_pair_with(text_a, text_b, true)
+}
+
+pub fn Tokenizer.encode_pair_with(t: Tokenizer, text_a: str, text_b: str, add_special_tokens: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    encode_pair_into(t, text_a, text_b, add_special_tokens, mut out)
+    out
+}
+
 pub fn Tokenizer.decode(t: Tokenizer, ids: Vec<u32>) -> str {
     t.decode_with(ids, true)
 }
@@ -215,6 +293,54 @@ pub fn Tokenizer.decode_with(t: Tokenizer, ids: Vec<u32>, skip_special_tokens: b
 
 pub fn Tokenizer.count(t: Tokenizer, text: str) -> u64 {
     t.encode(text).len()
+}
+
+/// Enable truncation for subsequent `encode` / `encode_pair` calls.
+/// `strategy` is `longest_first`, `only_first` or `only_second`; `direction`
+/// is `right` (keep the start) or `left` (keep the end).
+pub fn Tokenizer.enable_truncation(mut t: Tokenizer, max_length: u64, strategy: str, stride: u64, direction: str) {
+    t.truncation = .Some(Truncation {
+        max_length,
+        strategy: parse_trunc_strategy(strategy),
+        stride,
+        direction: parse_trunc_direction(direction),
+    })
+}
+
+pub fn Tokenizer.disable_truncation(mut t: Tokenizer) {
+    t.truncation = .None
+}
+
+/// Enable padding for subsequent `encode` / `encode_pair` calls. `length` 0
+/// pads to the longest sequence (a no-op for a single sequence);
+/// `direction` is `right` or `left`.
+pub fn Tokenizer.enable_padding(mut t: Tokenizer, length: u64, pad_id: u32, pad_token: str, direction: str, pad_to_multiple_of: u64) {
+    t.padding = .Some(Padding {
+        length,
+        pad_id,
+        pad_token: pad_token.clone(),
+        direction: parse_pad_direction(direction),
+        pad_to_multiple_of,
+    })
+}
+
+pub fn Tokenizer.disable_padding(mut t: Tokenizer) {
+    t.padding = .None
+}
+
+pub fn Tokenizer.truncation_desc(t: Tokenizer) -> str {
+    if t.truncation is .Some(tr) {
+        return "max_length=${tr.max_length}, strategy=${describe_trunc_strategy(tr.strategy)}, stride=${tr.stride}, direction=${describe_trunc_direction(tr.direction)}"
+    }
+    "none"
+}
+
+pub fn Tokenizer.padding_desc(t: Tokenizer) -> str {
+    if t.padding is .Some(p) {
+        let len = if p.length == 0 { "batch_longest" } else { "${p.length}" }
+        return "length=$len, pad_id=${p.pad_id}, pad_token=${p.pad_token}, direction=${describe_pad_direction(p.direction)}, pad_to_multiple_of=${p.pad_to_multiple_of}"
+    }
+    "none"
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {

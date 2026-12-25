@@ -139,9 +139,106 @@ fn bpe_merge_heap(t: Tokenizer, mut sym: Vec<u32>, mut out: Vec<u32>) {
     }
 }
 
+/// Character-level BPE (no ByteLevel pre-tokenizer, e.g. SentencePiece-style
+/// Gemma 4): each Unicode scalar is an atom looked up in the vocabulary, with
+/// `<0xXX>` byte fallback for unknown characters, then merged by rank.
+fn bpe_piece_chars(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    let text = bytes[lo..hi].to_str() catch { std.Malformed { .. } => return }
+    if t.ignore_merges {
+        let hit = t.vocab.get(text) ?? NO_ID
+        if hit != NO_ID {
+            out.push(hit)
+            return
+        }
+    }
+    let sym: Vec<u32> = []
+    let raw = std.bytes.of_str(text)
+    let b = raw.view_of()
+    let i: u64 = 0
+    let first = true
+    let pending_unk = false
+    while i < b.len() {
+        let d = decode_at(b, i)
+        let clen = d.1
+        let is_last = i + clen >= b.len()
+        let s = ""
+        if !first && !t.bpe_prefix.is_empty() {
+            s.push(t.bpe_prefix)
+        }
+        s.push(text[i..i + clen])
+        if is_last && !t.bpe_suffix.is_empty() {
+            s.push(t.bpe_suffix)
+        }
+        let id = t.vocab.get(s) ?? NO_ID
+        if id != NO_ID {
+            if pending_unk {
+                sym.push(t.unk_id)
+                pending_unk = false
+            }
+            sym.push(id)
+        } else if t.byte_fallback {
+            let sb = std.bytes.of_str(s)
+            let sv = sb.view_of()
+            let tmp: Vec<u32> = []
+            let ok = true
+            let j: u64 = 0
+            while j < sv.len() {
+                let bid = t.byte_fallback_id[sv[j].to_u64()]
+                if bid == NO_ID {
+                    ok = false
+                    break
+                }
+                tmp.push(bid)
+                j += 1
+            }
+            if ok {
+                for x in tmp {
+                    sym.push(x)
+                }
+            } else if t.unk_id != NO_ID {
+                if !(t.fuse_unk && pending_unk) {
+                    if pending_unk {
+                        sym.push(t.unk_id)
+                    }
+                    pending_unk = true
+                }
+            }
+        } else if t.unk_id != NO_ID {
+            if !(t.fuse_unk && pending_unk) {
+                if pending_unk {
+                    sym.push(t.unk_id)
+                }
+                pending_unk = true
+            }
+        }
+        i += clen
+        first = false
+    }
+    if pending_unk {
+        sym.push(t.unk_id)
+    }
+    let n = sym.len()
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        out.push(sym[0])
+        return
+    }
+    if n <= 32 {
+        bpe_merge_small(t, mut sym, mut out)
+    } else {
+        bpe_merge_heap(t, mut sym, mut out)
+    }
+}
+
 /// Tokenize one pre-tokenized piece with the BPE model.
 pub fn bpe_piece(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
     if lo >= hi {
+        return
+    }
+    if !t.byte_level {
+        bpe_piece_chars(t, bytes, lo, hi, mut out)
         return
     }
     if t.ignore_merges {

@@ -10,6 +10,52 @@ fn describe_behavior(b: SplitBehavior) -> str {
     }
 }
 
+pub fn parse_trunc_strategy(s: str) -> TruncStrategy {
+    if s == "only_first" || s == "OnlyFirst" {
+        return TruncStrategy.OnlyFirst
+    }
+    if s == "only_second" || s == "OnlySecond" {
+        return TruncStrategy.OnlySecond
+    }
+    TruncStrategy.LongestFirst
+}
+
+pub fn describe_trunc_strategy(s: TruncStrategy) -> str {
+    match s {
+        TruncStrategy.LongestFirst => "longest_first",
+        TruncStrategy.OnlyFirst => "only_first",
+        TruncStrategy.OnlySecond => "only_second",
+    }
+}
+
+pub fn parse_trunc_direction(s: str) -> TruncDirection {
+    if s == "left" || s == "Left" {
+        return TruncDirection.Left
+    }
+    TruncDirection.Right
+}
+
+pub fn describe_trunc_direction(d: TruncDirection) -> str {
+    match d {
+        TruncDirection.Left => "left",
+        TruncDirection.Right => "right",
+    }
+}
+
+pub fn parse_pad_direction(s: str) -> PadDirection {
+    if s == "left" || s == "Left" {
+        return PadDirection.Left
+    }
+    PadDirection.Right
+}
+
+pub fn describe_pad_direction(d: PadDirection) -> str {
+    match d {
+        PadDirection.Left => "left",
+        PadDirection.Right => "right",
+    }
+}
+
 pub fn describe_normalizer(n: Normalizer) -> str {
     match n {
         Normalizer.Empty => "none",
@@ -30,7 +76,13 @@ pub fn describe_normalizer(n: Normalizer) -> str {
         Normalizer.Lowercase => "Lowercase",
         Normalizer.StripAccents => "StripAccents",
         Normalizer.Replace { pattern, content } => "Replace($pattern -> $content)",
+        Normalizer.ReplaceRegex { content, .. } => "Replace(regex -> $content)",
         Normalizer.Prepend { prepend } => "Prepend($prepend)",
+        Normalizer.Strip { left, right } => "Strip(left=$left, right=$right)",
+        Normalizer.NFC => "NFC",
+        Normalizer.NFD => "NFD",
+        Normalizer.NFKC => "NFKC",
+        Normalizer.NFKD => "NFKD",
     }
 }
 
@@ -41,6 +93,12 @@ pub fn describe_pretok(p: PreTok) -> str {
         PreTok.SplitQwen2 { behavior, invert } => "Split(Qwen2 regex, ${describe_behavior(behavior)}, invert=$invert)",
         PreTok.SplitGpt2 { behavior, invert } => "Split(GPT-2 regex, ${describe_behavior(behavior)}, invert=$invert)",
         PreTok.SplitRegex { behavior, invert, .. } => "Split(regex, ${describe_behavior(behavior)}, invert=$invert)",
+        PreTok.SplitLiteral { pattern, behavior, invert } => "Split(\"$pattern\", ${describe_behavior(behavior)}, invert=$invert)",
+        PreTok.Metaspace { replacement, prepend_scheme, split } => {
+            let scheme = if prepend_scheme == 0 { "always" } else if prepend_scheme == 1 { "first" } else { "never" }
+            "Metaspace(replacement=$replacement, prepend_scheme=$scheme, split=$split)"
+        },
+        PreTok.Digits { individual } => "Digits(individual_digits=$individual)",
         PreTok.Bert => "BertPreTokenizer",
         PreTok.Whitespace => "Whitespace",
         PreTok.WhitespaceSplit => "WhitespaceSplit",
@@ -66,6 +124,15 @@ pub fn describe_decoder(d: Decoder) -> str {
         Decoder.ByteLevel => "ByteLevel",
         Decoder.WordPiece { prefix, cleanup } => "WordPiece(prefix=$prefix, cleanup=$cleanup)",
         Decoder.Spm { add_space_prefix } => "Spm(add_space_prefix=$add_space_prefix)",
+        Decoder.Replace { pattern, content } => "Replace($pattern -> $content)",
+        Decoder.ReplaceRegex { content, .. } => "Replace(regex -> $content)",
+        Decoder.ByteFallback => "ByteFallback",
+        Decoder.Fuse => "Fuse",
+        Decoder.Strip { content, start, stop } => "Strip($content, start=$start, stop=$stop)",
+        Decoder.Metaspace { replacement, prepend_scheme } => {
+            let scheme = if prepend_scheme == 0 { "always" } else if prepend_scheme == 1 { "first" } else { "never" }
+            "Metaspace(replacement=$replacement, prepend_scheme=$scheme)"
+        },
         Decoder.Sequence(items) => {
             let s = "Sequence["
             let first = true
@@ -82,21 +149,30 @@ pub fn describe_decoder(d: Decoder) -> str {
     }
 }
 
+fn describe_template(items: Vec<PostItem>) -> str {
+    let s = ""
+    let first = true
+    for item in items {
+        if !first {
+            s.push(" ")
+        }
+        match item {
+            PostItem.Special(id) => s.push("#$id"),
+            PostItem.SeqA => s.push("A"),
+            PostItem.SeqB => s.push("B"),
+        }
+        first = false
+    }
+    s
+}
+
 pub fn describe_post(p: PostProc) -> str {
     match p {
         PostProc.None => "none",
-        PostProc.Template { single } => {
-            let s = "TemplateProcessing("
-            let first = true
-            for item in single {
-                if !first {
-                    s.push(" ")
-                }
-                match item {
-                    PostItem.Special(id) => s.push("#$id"),
-                    PostItem.Sequence => s.push("A"),
-                }
-                first = false
+        PostProc.Template { single, pair } => {
+            let s = "TemplateProcessing(${describe_template(single)}"
+            if pair.len() > 0 {
+                s.push(" | ${describe_template(pair)}")
             }
             s.push(")")
             s

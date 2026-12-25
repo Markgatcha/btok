@@ -104,7 +104,7 @@ fn gguf_pretok(pre: str) -> PreTok {
     if pre == "qwen2" || pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" {
         return PreTok.SplitQwen2 { behavior: SplitBehavior.Isolated, invert: false }
     }
-    if pre == "llama3" || pre == "llama-bpe" {
+    if pre == "llama3" || pre == "llama-bpe" || pre == "lfm2" {
         if compile_pcre_opt(LLAMA3_PATTERN) is .Some(matcher) {
             return PreTok.SplitRegex { matcher, behavior: SplitBehavior.Isolated, invert: false }
         }
@@ -120,7 +120,7 @@ fn gguf_pretok_name(model: str, pre: str) -> str {
         if pre == "qwen2" || pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" {
             return "Split(Qwen2 regex, Isolated) [GGUF pre=$pre]"
         }
-        if pre == "llama3" || pre == "llama-bpe" {
+        if pre == "llama3" || pre == "llama-bpe" || pre == "lfm2" {
             return "Split(Llama-3 regex, Isolated) [GGUF pre=$pre]"
         }
         return "Split(GPT-2 regex, Isolated) [GGUF pre '$pre' mapped to GPT-2]"
@@ -233,7 +233,7 @@ pub fn load_gguf_buf(b: [u8]) -> Tokenizer fails { Error } {
     } else {
         Decoder.ByteLevel
     }
-    let ignore_merges = model == "gpt2" && (pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" || pre == "qwen2")
+    let ignore_merges = model == "gpt2" && (pre == "pixtral" || pre == "tekken" || pre == "tekken-num3" || pre == "qwen2" || pre == "lfm2" || pre == "llama3" || pre == "llama-bpe")
     let (byte_char_id, byte_fallback_id) = build_byte_tables(vocab)
     let (added_ac, added_order) = build_added_ac(added)
     let added_map: Map<str, u32> = Map.new()
@@ -293,6 +293,7 @@ pub fn load_gguf_buf(b: [u8]) -> Tokenizer fails { Error } {
         add_eos,
         bpe_prefix: "",
         bpe_suffix: "",
+        byte_level: model == "gpt2",
         spm_add_space_prefix: opt_bool_or(gguf.get_bool(b, "tokenizer.ggml.add_space_prefix"), true),
         model_name,
         normalizer_name,
@@ -303,6 +304,12 @@ pub fn load_gguf_buf(b: [u8]) -> Tokenizer fails { Error } {
         scores,
         token_types,
         gguf_pre: pre,
+        uni_scores: [],
+        uni_min_score: 0.0,
+        uni_max_len: 0,
+        uni_fuse_unk: false,
+        truncation: .None,
+        padding: .None,
     }
 }
 

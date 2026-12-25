@@ -1,6 +1,6 @@
 namespace btok
 
-fn decode_byte_level(toks: Vec<str>) -> str {
+fn decode_byte_level_chain(toks: Vec<str>) -> Vec<str> {
     let out = std.bytes.Bytes.with_capacity(64)
     for tok in toks {
         let raw = std.bytes.of_str(tok)
@@ -26,7 +26,9 @@ fn decode_byte_level(toks: Vec<str>) -> str {
             out.push_bytes(b)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+    let one: Vec<str> = []
+    one.push(out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) })
+    one
 }
 
 fn wp_cleanup(s: str) -> str {
@@ -36,8 +38,8 @@ fn wp_cleanup(s: str) -> str {
     r
 }
 
-fn decode_wordpiece(toks: Vec<str>, prefix: str, cleanup: bool) -> str {
-    let out = ""
+fn decode_wordpiece_chain(toks: Vec<str>, prefix: str, cleanup: bool) -> Vec<str> {
+    let out: Vec<str> = []
     let i: u64 = 0
     for tok in toks {
         let piece = ""
@@ -60,28 +62,240 @@ fn decode_wordpiece(toks: Vec<str>, prefix: str, cleanup: bool) -> str {
     out
 }
 
-fn decode_chain(d: Decoder, move toks: Vec<str>) -> str {
-    match d {
-        Decoder.None => std.text.join(toks, " "),
-        Decoder.ByteLevel => decode_byte_level(toks),
-        Decoder.WordPiece { prefix, cleanup } => decode_wordpiece(toks, prefix, cleanup),
-        Decoder.Spm { add_space_prefix } => {
-            let joined = std.text.join(toks, "")
-            let s = joined.replace("▁", " ")
-            if add_space_prefix && s.starts_with(" ") {
-                s[1..].clone()
+fn decode_spm_chain(toks: Vec<str>, add_space_prefix: bool) -> Vec<str> {
+    let joined = std.text.join(toks, "")
+    let s = joined.replace("▁", " ")
+    let one: Vec<str> = []
+    if add_space_prefix && s.starts_with(" ") {
+        one.push(s[1..].clone())
+    } else {
+        one.push(s)
+    }
+    one
+}
+
+fn decode_replace_chain(toks: Vec<str>, pattern: str, content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in toks {
+        if pattern.is_empty() {
+            out.push(tok.clone())
+        } else {
+            out.push(tok.replace(pattern, content))
+        }
+    }
+    out
+}
+
+fn decode_replace_regex_chain(toks: Vec<str>, matcher: regex.PcreMatcher, content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in toks {
+        let raw = std.bytes.of_str(tok)
+        let b = raw.view_of()
+        let buf = std.bytes.Bytes.with_capacity(tok.len() + 16)
+        let at: u64 = 0
+        let pos: u64 = 0
+        while at <= b.len() {
+            let caps = regex.PcreMatcher.captures_at(matcher, b, at)
+            if caps is .Some(groups) {
+                if groups[0] is .Some(sp) {
+                    if sp.lo > pos {
+                        buf.push_bytes(b[pos..sp.lo])
+                    }
+                    expand_replacement(content, b, groups, mut buf)
+                    pos = sp.hi
+                    if sp.hi == sp.lo {
+                        if sp.hi < b.len() {
+                            buf.push_byte(b[sp.hi])
+                            pos = sp.hi + 1
+                        }
+                        at = sp.hi + 1
+                    } else {
+                        at = sp.hi
+                    }
+                } else {
+                    break
+                }
             } else {
-                s
+                break
             }
+        }
+        if pos < b.len() {
+            buf.push_bytes(b[pos..b.len()])
+        }
+        out.push(buf.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(buf.view_of()) })
+    }
+    out
+}
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_i32()
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a').to_i32() + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A').to_i32() + 10
+    }
+    -1
+}
+
+fn byte_token_value(tok: str) -> i32 {
+    if tok.len() != 6 || !tok.starts_with("<0x") || !tok.ends_with(">") {
+        return -1
+    }
+    let hi = hex_nibble(tok.byte(3))
+    let lo = hex_nibble(tok.byte(4))
+    if hi < 0 || lo < 0 {
+        return -1
+    }
+    (hi << 4) | lo
+}
+
+fn flush_bytes(acc: std.bytes.Bytes, mut out: Vec<str>) {
+    if acc.len() == 0 {
+        return
+    }
+    let s = acc.to_str() catch {
+        std.Malformed { .. } => {
+            let bad = ""
+            let n = acc.len()
+            let k: u64 = 0
+            while k < n {
+                bad.push("�")
+                k += 1
+            }
+            out.push(bad)
+            return
         },
+    }
+    out.push(s)
+}
+
+fn decode_byte_fallback_chain(toks: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let acc = std.bytes.Bytes.with_capacity(8)
+    for tok in toks {
+        let v = byte_token_value(tok)
+        if v >= 0 {
+            acc.push_byte(v.to_u8())
+        } else {
+            if acc.len() > 0 {
+                flush_bytes(acc, mut out)
+                acc = std.bytes.Bytes.with_capacity(8)
+            }
+            out.push(tok.clone())
+        }
+    }
+    if acc.len() > 0 {
+        flush_bytes(acc, mut out)
+    }
+    out
+}
+
+fn decode_fuse_chain(toks: Vec<str>) -> Vec<str> {
+    let one: Vec<str> = []
+    one.push(std.text.join(toks, ""))
+    one
+}
+
+fn decode_strip_chain(toks: Vec<str>, content: str, start: u64, stop: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let craw = std.bytes.of_str(content)
+    let c0: u32 = if content.is_empty() { ' ' } else { decode_at(craw.view_of(), 0).0 }
+    for tok in toks {
+        let raw = std.bytes.of_str(tok)
+        let b = raw.view_of()
+        let starts: Vec<u64> = []
+        let i: u64 = 0
+        while i < b.len() {
+            starts.push(i)
+            let d = decode_at(b, i)
+            i += d.1
+        }
+        let n = starts.len()
+        let start_cut: u64 = 0
+        let k: u64 = 0
+        while k < start && k < n {
+            let d = decode_at(b, starts[k])
+            if d.0 == c0 {
+                start_cut = k + 1
+                k += 1
+            } else {
+                break
+            }
+        }
+        let stop_cut = n
+        let j: u64 = 0
+        while j < stop && j < n {
+            let idx = n - j - 1
+            let d = decode_at(b, starts[idx])
+            if d.0 == c0 {
+                stop_cut = idx
+                j += 1
+            } else {
+                break
+            }
+        }
+        if stop_cut < start_cut {
+            stop_cut = start_cut
+        }
+        if start_cut >= n {
+            out.push("")
+        } else {
+            let end_byte = if stop_cut < n { starts[stop_cut] } else { b.len() }
+            out.push(tok[starts[start_cut]..end_byte].clone())
+        }
+    }
+    out
+}
+
+fn decode_metaspace_chain(toks: Vec<str>, replacement: str, prepend_scheme: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let rraw = std.bytes.of_str(replacement)
+    let rep_cp: u32 = if replacement.is_empty() { 0x2581 } else { decode_at(rraw.view_of(), 0).0 }
+    let i: u64 = 0
+    for tok in toks {
+        let s = ""
+        let raw = std.bytes.of_str(tok)
+        let b = raw.view_of()
+        let p: u64 = 0
+        while p < b.len() {
+            let d = decode_at(b, p)
+            p += d.1
+            if d.0 == rep_cp {
+                if i == 0 && prepend_scheme != 2 {
+                    continue
+                }
+                s.push(" ")
+            } else {
+                std.text.push_scalar(mut s, d.0)
+            }
+        }
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+fn decode_chain(d: Decoder, move toks: Vec<str>) -> Vec<str> {
+    match d {
+        Decoder.None => toks,
+        Decoder.ByteLevel => decode_byte_level_chain(toks),
+        Decoder.WordPiece { prefix, cleanup } => decode_wordpiece_chain(toks, prefix, cleanup),
+        Decoder.Spm { add_space_prefix } => decode_spm_chain(toks, add_space_prefix),
+        Decoder.Replace { pattern, content } => decode_replace_chain(toks, pattern, content),
+        Decoder.ReplaceRegex { matcher, content } => decode_replace_regex_chain(toks, matcher, content),
+        Decoder.ByteFallback => decode_byte_fallback_chain(toks),
+        Decoder.Fuse => decode_fuse_chain(toks),
+        Decoder.Strip { content, start, stop } => decode_strip_chain(toks, content, start, stop),
+        Decoder.Metaspace { replacement, prepend_scheme } => decode_metaspace_chain(toks, replacement, prepend_scheme),
         Decoder.Sequence(items) => {
             let cur = toks
             for item in items {
-                let one: Vec<str> = []
-                one.push(decode_chain(item, move cur))
-                cur = one
+                cur = decode_chain(item, move cur)
             }
-            std.text.join(cur, "")
+            cur
         },
     }
 }
@@ -102,5 +316,11 @@ pub fn decode_ids(t: Tokenizer, ids: Vec<u32>, skip_special: bool) -> str {
         }
         toks.push(s.clone())
     }
-    decode_chain(t.decoder, move toks)
+    match t.decoder {
+        Decoder.None => std.text.join(toks, " "),
+        _ => {
+            let parts = decode_chain(t.decoder, move toks)
+            std.text.join(parts, "")
+        },
+    }
 }

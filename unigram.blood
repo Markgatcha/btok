@@ -1,0 +1,144 @@
+namespace btok
+
+fn emit_unigram_piece(t: Tokenizer, text: str, start_byte: u64, end_byte: u64, mut out: Vec<u32>) {
+    let piece = text[start_byte..end_byte]
+    let id = t.vocab.get(piece) ?? NO_ID
+    if id != NO_ID {
+        out.push(id)
+        return
+    }
+    if t.byte_fallback {
+        let raw = std.bytes.of_str(piece)
+        let b = raw.view_of()
+        let tmp: Vec<u32> = []
+        let ok = true
+        let j: u64 = 0
+        while j < b.len() {
+            let bid = t.byte_fallback_id[b[j].to_u64()]
+            if bid == NO_ID {
+                ok = false
+                break
+            }
+            tmp.push(bid)
+            j += 1
+        }
+        if ok {
+            for x in tmp {
+                out.push(x)
+            }
+            return
+        }
+    }
+    if t.unk_id != NO_ID {
+        out.push(t.unk_id)
+    }
+}
+
+/// SentencePiece Unigram model: Viterbi segmentation over the vocabulary with
+/// `unk_score = min_score - 10.0`, fused unknown spans, and `<0xXX>` byte
+/// fallback for pieces that are not in the vocabulary.
+pub fn unigram_piece(t: Tokenizer, bytes: [u8], lo: u64, hi: u64, mut out: Vec<u32>) {
+    if lo >= hi {
+        return
+    }
+    let text = bytes[lo..hi].to_str() catch { std.Malformed { .. } => return }
+    let raw = std.bytes.of_str(text)
+    let b = raw.view_of()
+    let n = b.len()
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        starts.push(i)
+        let d = decode_at(b, i)
+        i += d.1
+    }
+    starts.push(n)
+    let nchars = starts.len() - 1
+    let best_score: Vec<f64> = []
+    let best_from: Vec<u32> = []
+    let best_id: Vec<u32> = []
+    for _ in 0..(nchars + 1) {
+        best_score.push(-1.0e300)
+        best_from.push(0xFFFFFFFF)
+        best_id.push(NO_ID)
+    }
+    best_score.items.set(0, 0.0)
+    let unk_score = t.uni_min_score - 10.0
+    let max_len = t.uni_max_len
+    let ci: u64 = 0
+    while ci < nchars {
+        let base = best_score[ci]
+        if base <= -1.0e299 {
+            ci += 1
+            continue
+        }
+        let start_byte = starts[ci]
+        let has_single = false
+        let cj = ci + 1
+        while cj <= nchars {
+            let end_byte = starts[cj]
+            if max_len > 0 && end_byte - start_byte > max_len {
+                break
+            }
+            let cand = text[start_byte..end_byte]
+            let id = t.vocab.get(cand) ?? NO_ID
+            if id != NO_ID && id.to_u64() < t.uni_scores.len() {
+                let score = t.uni_scores[id.to_u64()] + base
+                if best_from[cj] == 0xFFFFFFFF || score > best_score[cj] {
+                    best_score.items.set(cj, score)
+                    best_from.items.set(cj, ci.to_u32())
+                    best_id.items.set(cj, id)
+                }
+                if cj == ci + 1 {
+                    has_single = true
+                }
+            }
+            cj += 1
+        }
+        if !has_single && t.unk_id != NO_ID {
+            let cj = ci + 1
+            let score = unk_score + base
+            if best_from[cj] == 0xFFFFFFFF || score > best_score[cj] {
+                best_score.items.set(cj, score)
+                best_from.items.set(cj, ci.to_u32())
+                best_id.items.set(cj, t.unk_id)
+            }
+        }
+        ci += 1
+    }
+    let pieces_start: Vec<u64> = []
+    let pieces_end: Vec<u64> = []
+    let pieces_id: Vec<u32> = []
+    let cur = nchars
+    while cur > 0 {
+        let from = best_from[cur]
+        if from == 0xFFFFFFFF {
+            break
+        }
+        let fu = from.to_u64()
+        pieces_start.push(starts[fu])
+        pieces_end.push(starts[cur])
+        pieces_id.push(best_id[cur])
+        cur = fu
+    }
+    let m = pieces_start.len()
+    let idx: u64 = 0
+    while idx < m {
+        let r = m - 1 - idx
+        let id = pieces_id[r]
+        if t.uni_fuse_unk && id == t.unk_id {
+            let start_byte = pieces_start[r]
+            let end_byte = pieces_end[r]
+            let rr = r
+            while rr > 0 && pieces_id[rr - 1] == t.unk_id {
+                rr -= 1
+                end_byte = pieces_end[rr]
+            }
+            emit_unigram_piece(t, text, start_byte, end_byte, mut out)
+            idx = m - rr
+        } else {
+            emit_unigram_piece(t, text, pieces_start[r], pieces_end[r], mut out)
+            idx += 1
+        }
+    }
+}

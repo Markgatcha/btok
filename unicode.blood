@@ -185,3 +185,198 @@ pub fn cp_at(bytes: [u8], at: u64) -> u32 {
     let d = decode_at(bytes, at)
     d.0
 }
+
+/// Canonical combining class (0 for starters).
+pub fn ccc_cp(cp: u32) -> u32 {
+    if cp < 0x300 {
+        return 0
+    }
+    if find_key(CCC_KEYS, cp) is .Some(i) {
+        return CCC_VALS[i]
+    }
+    0
+}
+
+fn blob_cp(keys: [u32], off: [u32], data: [u8], cp: u32) -> Option<str> {
+    if find_key(keys, cp) is .Some(i) {
+        let a = off[i]
+        let b = off[i + 1]
+        return .Some(std.text.from_utf8_lossy(data[a..b]))
+    }
+    .None
+}
+
+fn push_hangul_decomp(mut out: Vec<u32>, cp: u32) {
+    let s = cp - 0xAC00
+    let l = 0x1100 + s / 588
+    let v = 0x1161 + (s % 588) / 28
+    let t = s % 28
+    out.push(l)
+    out.push(v)
+    if t != 0 {
+        out.push(0x11A7 + t)
+    }
+}
+
+fn push_str_cps(mut out: Vec<u32>, s: str) {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let i: u64 = 0
+    while i < b.len() {
+        let d = decode_at(b, i)
+        i += d.1
+        out.push(d.0)
+    }
+}
+
+fn push_decomp(mut out: Vec<u32>, cp: u32, compat: bool) {
+    if cp < 0xA0 {
+        out.push(cp)
+        return
+    }
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        push_hangul_decomp(mut out, cp)
+        return
+    }
+    if compat {
+        if blob_cp(NFKD_KEYS, NFKD_OFF, NFKD_DATA, cp) is .Some(s) {
+            push_str_cps(mut out, s)
+            return
+        }
+    } else {
+        if blob_cp(NFD_KEYS, NFD_OFF, NFD_DATA, cp) is .Some(s) {
+            push_str_cps(mut out, s)
+            return
+        }
+    }
+    out.push(cp)
+}
+
+fn canonical_order(mut cps: Vec<u32>) {
+    let n = cps.len()
+    let i: u64 = 1
+    while i < n {
+        let c = cps[i]
+        let cc = ccc_cp(c)
+        if cc > 0 {
+            let j = i
+            while j > 0 {
+                let p = cps[j - 1]
+                let pc = ccc_cp(p)
+                if pc > cc {
+                    cps.items.set(j, p)
+                    cps.items.set(j - 1, c)
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Primary composite of `a` and `b`, or 0 when they do not compose.
+pub fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
+        return 0xAC00 + (a - 0x1100) * 588 + (b - 0x1161) * 28
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2 {
+        return a + (b - 0x11A7)
+    }
+    let key = (a.to_u64() << 32) | b.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = COMPOSE_KEYS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = COMPOSE_KEYS[mid]
+        if k == key {
+            return COMPOSE_VALS[mid]
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0
+}
+
+fn compose_cps(cps: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if cps.len() == 0 {
+        return out
+    }
+    out.push(cps[0])
+    let starter_pos: u64 = 0
+    let last_ccc: u32 = 0
+    let i: u64 = 1
+    while i < cps.len() {
+        let c = cps[i]
+        let cc = ccc_cp(c)
+        if last_ccc == 0 || last_ccc < cc {
+            let starter = out[starter_pos]
+            let comp = compose_pair(starter, c)
+            if comp != 0 {
+                out.items.set(starter_pos, comp)
+                i += 1
+                continue
+            }
+        }
+        if cc == 0 {
+            starter_pos = out.len()
+        }
+        last_ccc = cc
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+fn cps_to_str(cps: Vec<u32>) -> str {
+    let out = std.text.with_capacity(cps.len() * 2)
+    let k: u64 = 0
+    while k < cps.len() {
+        std.text.push_scalar(mut out, cps[k])
+        k += 1
+    }
+    out
+}
+
+priv fn normalize_cps(text: str, compat: bool, compose: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    let b = raw.view_of()
+    let cps: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let d = decode_at(b, i)
+        i += d.1
+        push_decomp(mut cps, d.0, compat)
+    }
+    canonical_order(mut cps)
+    if compose {
+        let composed = compose_cps(cps)
+        return cps_to_str(composed)
+    }
+    cps_to_str(cps)
+}
+
+/// Unicode Normalization Form D (canonical decomposition).
+pub fn normalize_nfd(text: str) -> str {
+    normalize_cps(text, false, false)
+}
+
+/// Unicode Normalization Form KD (compatibility decomposition).
+pub fn normalize_nfkd(text: str) -> str {
+    normalize_cps(text, true, false)
+}
+
+/// Unicode Normalization Form C (canonical decomposition + composition).
+pub fn normalize_nfc(text: str) -> str {
+    normalize_cps(text, false, true)
+}
+
+/// Unicode Normalization Form KC (compatibility decomposition + composition).
+pub fn normalize_nfkc(text: str) -> str {
+    normalize_cps(text, true, true)
+}

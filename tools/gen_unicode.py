@@ -45,6 +45,13 @@ def fmt_u32_array(name, values, per_line=16):
     return f"pub const {name}: [u32; {len(values)}] = [\n" + "\n".join(lines) + "\n]\n"
 
 
+def fmt_u64_array(name, values, per_line=8):
+    lines = []
+    for i in range(0, len(values), per_line):
+        lines.append("    " + ", ".join(str(v) for v in values[i:i + per_line]) + ",")
+    return f"pub const {name}: [u64; {len(values)}] = [\n" + "\n".join(lines) + "\n]\n"
+
+
 def fmt_u8_array(name, values, per_line=24):
     lines = []
     for i in range(0, len(values), per_line):
@@ -113,6 +120,45 @@ def main():
             strip_keys.append(cp)
             strip_vals.append(stripped)
 
+    # Unicode normalization tables (NFC/NFD/NFKC/NFKD). Hangul syllables are
+    # decomposed/composed algorithmically in Blood, so they are left out.
+    def norm_blob(form):
+        keys, vals = [], []
+        for cp in cps():
+            if 0xAC00 <= cp <= 0xD7A3:
+                continue
+            ch = chr(cp)
+            n = unicodedata.normalize(form, ch)
+            if n != ch:
+                keys.append(cp)
+                vals.append(n)
+        return keys, vals
+
+    nfd_keys, nfd_vals = norm_blob("NFD")
+    nfkd_keys, nfkd_vals = norm_blob("NFKD")
+
+    compose_pairs = []
+    for cp in cps():
+        d = unicodedata.decomposition(chr(cp))
+        if not d or d.startswith("<"):
+            continue
+        parts = d.split()
+        if len(parts) != 2:
+            continue
+        a, b = int(parts[0], 16), int(parts[1], 16)
+        if unicodedata.normalize("NFC", chr(a) + chr(b)) == chr(cp):
+            compose_pairs.append(((a << 32) | b, cp))
+    compose_pairs.sort()
+    compose_keys = [p[0] for p in compose_pairs]
+    compose_vals = [p[1] for p in compose_pairs]
+
+    ccc_keys, ccc_vals = [], []
+    for cp in cps():
+        c = unicodedata.combining(chr(cp))
+        if c:
+            ccc_keys.append(cp)
+            ccc_vals.append(c)
+
     # GPT-2 byte <-> unicode alphabet
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + \
         list(range(ord("®"), ord("ÿ") + 1))
@@ -156,6 +202,12 @@ def main():
 
     out.append(blob("LOWER", lower_keys, lower_vals))
     out.append(blob("STRIP", strip_keys, strip_vals))
+    out.append(blob("NFD", nfd_keys, nfd_vals))
+    out.append(blob("NFKD", nfkd_keys, nfkd_vals))
+    out.append(fmt_u64_array("COMPOSE_KEYS", compose_keys))
+    out.append(fmt_u32_array("COMPOSE_VALS", compose_vals))
+    out.append(fmt_u32_array("CCC_KEYS", ccc_keys))
+    out.append(fmt_u32_array("CCC_VALS", ccc_vals))
     out.append(fmt_u32_array("BYTE_TO_CP", byte_to_cp, per_line=16))
     out.append(fmt_u32_array("CP_TO_BYTE", cp_to_byte, per_line=16))
 
@@ -163,7 +215,8 @@ def main():
     sys.stderr.write(
         f"letters={len(letters)} numbers={len(numbers)} marks={len(marks)} "
         f"punct={len(punct)} control={len(control)} lower={len(lower_keys)} "
-        f"strip={len(strip_keys)} bytes={sum(len(v.encode()) for v in strip_vals) + sum(len(v.encode()) for v in lower_vals)}\n")
+        f"strip={len(strip_keys)} nfd={len(nfd_keys)} nfkd={len(nfkd_keys)} compose={len(compose_keys)} ccc={len(ccc_keys)} "
+        f"bytes={sum(len(v.encode()) for v in strip_vals) + sum(len(v.encode()) for v in lower_vals) + sum(len(v.encode()) for v in nfd_vals) + sum(len(v.encode()) for v in nfkd_vals)}\n")
 
 
 if __name__ == "__main__":
