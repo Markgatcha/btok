@@ -1,6 +1,6 @@
 namespace btok
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.1.1"
 
 /// Sentinel for "no token id" in fields that are `u32` for compactness.
 pub const NO_ID: u32 = 0xFFFFFFFF

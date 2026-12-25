@@ -122,7 +122,7 @@ btok --help
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:Markgatcha/btok@v0.2.0 --caps Fs,Stdio,Env,Clock
+blood pkg add github:Markgatcha/btok@v0.1.1 --caps Fs,Stdio,Env,Clock
 ```
 
 Blood grants external packages no capabilities by default. The library itself only needs `.Fs`; the package also ships the CLI and benchmark drivers, which need `.Stdio`, `.Env` and `.Clock`, so the dependency is granted all four.
@@ -300,7 +300,7 @@ Median of 5 runs (Windows 11 x86_64, Blood 0.0.22 `--release --lto full`, Python
 - On the Dory2 GGUF file, `llama-tokenize` (llama.cpp, `--no-escape`) produces the same 106,532 token ids as btok on the benchmark text, in 1,089 ms wall time including loading the model, versus btok's 13.5 ms encode after a 119 ms load.
 - Startup: `btok --version` takes **11 ms** (median), `btok info gpt2.tokenizer.json` **51 ms**; `python -c "import tokenizers"` takes **127 ms** and loading gpt2 in Python **208 ms**.
 - Binary size: `btok.exe` is **1,347,584 bytes** (~1.29 MiB).
-- An A/B run against the v0.1.0 benchmark binary on gpt2 shows no regression (v0.2.0 7.5–7.6 ms encode vs v0.1.0 7.7–8.6 ms across alternating runs; the table above is a single all-models session and reflects machine noise).
+- An A/B run against the v0.1.0 benchmark binary on gpt2 shows no regression (v0.1.1 7.5–7.6 ms encode vs v0.1.0 7.7–8.6 ms across alternating runs; the table above is a single all-models session and reflects machine noise).
 
 Raw medians, min and max are in [`bench/results.json`](bench/results.json).
 
